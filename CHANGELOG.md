@@ -18,6 +18,8 @@ RIFE 提交资源复用（2026-11-28）：默认在完整图中复用固定节�
 
 ## Unreleased
 
+- 修复全新检出时 `pnpm test:quality` 的三处 `ENOENT`：AI 报告和构建标识测试自行创建并清理各自的临时目录，不再依赖 Chrome 测试先运行。
+
 - RT4KSR x2 已折叠模型的五个卷积共享相邻像素的采样；保留低层逐像素 `deployConvolution: 'reference'` 对照。输出精度、模型和播放器预算不变。[实测及未达标边界](docs/development/sr-deploy-spatial-pair-v8.md)。
 
 - RIFE 的 40 个完整 f32 残差卷积默认成对计算横向像素，保留单像素参考内核。模型张量、精度和性能门槛不变；候选已通过奇数/720p逐元素比较，正式媒体与长期资格独立记录。

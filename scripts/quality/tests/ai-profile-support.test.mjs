@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { parseProfileOptions, reserveProfileOutput, cadenceSlots, summarize } from '../ai-profile-support.mjs'
+import { createTestWorkspace } from './test-workspace.mjs'
 
 const root = fileURLToPath(new URL('../../..', import.meta.url))
 
@@ -42,13 +43,13 @@ test('cadence uses integer source/output ratios and preserves timestamps beyond 
   assert.ok(faster.at(-1).timestamp > 2_300_000_000)
 })
 
-test('profile reservation rejects an existing result without altering its bytes', async () => {
-  const folder = await mkdtemp(resolve(root, '.release-tmp/chrome-windows/temp/profile-contract-'))
-  const output = resolve(folder, 'report.json')
-  const reservation = await reserveProfileOutput(root, output)
+test('profile reservation rejects an existing result without altering its bytes', async t => {
+  const workspace = await createTestWorkspace(t)
+  const output = resolve(workspace, 'report.json')
+  const reservation = await reserveProfileOutput(workspace, output)
   await reservation.finish({ preserved: true })
   const before = await readFile(output)
-  await assert.rejects(reserveProfileOutput(root, output), /exist/i)
+  await assert.rejects(reserveProfileOutput(workspace, output), { code: 'EEXIST' })
   assert.deepEqual(await readFile(output), before)
 })
 

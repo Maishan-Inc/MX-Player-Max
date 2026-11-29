@@ -1,12 +1,15 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, writeFile } from 'node:fs/promises'
+import { writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { reserveVideoDirectory, requireSustainedMedia, buildIdentity, parseVideoProbe } from '../ai-video-support.mjs'
-const root = resolve('.')
-test('failed report directories cannot be reused or escape the project', async () => {
-  const directory = await mkdtemp(resolve(root, '.release-tmp/video-support-test-'))
-  await assert.rejects(reserveVideoDirectory(root, directory), /EEXIST/)
+import { createTestWorkspace } from './test-workspace.mjs'
+
+test('failed report directories cannot be reused or escape the project', async t => {
+  const root = await createTestWorkspace(t)
+  const directory = resolve(root, 'report')
+  await reserveVideoDirectory(root, directory)
+  await assert.rejects(reserveVideoDirectory(root, directory), { code: 'EEXIST' })
   await assert.rejects(reserveVideoDirectory(root, resolve(root, '../outside-video-report')), /inside/)
 })
 test('sustained rate uses actual media duration and never substitutes a loop', () => {
@@ -14,8 +17,8 @@ test('sustained rate uses actual media duration and never substitutes a loop', (
   assert.throws(() => requireSustainedMedia(2300, 1800, 1.25, false, true), /loop/)
   requireSustainedMedia(2300, 1800, 1.25, false, false)
 })
-test('served build identity detects asset edits independently from sources', async () => {
-  const directory = await mkdtemp(resolve(root, '.release-tmp/video-build-test-'))
+test('served build identity detects asset edits independently from sources', async t => {
+  const directory = await createTestWorkspace(t)
   await writeFile(resolve(directory, 'asset.js'), 'old')
   const before = await buildIdentity(directory)
   await writeFile(resolve(directory, 'asset.js'), 'new')
