@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { describe, expect, it, vi } from 'vitest'
+import { compileRt4kSrModel } from '../src/gpu/deploy'
 import {
   PACKED_CONVOLUTION_WGSL,
   PACKED_GATHER_WGSL,
@@ -177,6 +178,26 @@ describe('real MXAI model graphs', () => {
     store.close()
   })
 
+  it.each(['spatial-pair', 'reference'] as const)('maps only the five deploy passes to %s at odd width', async mode => {
+    const asset = await loadAsset('../assets/weights/rt4ksr/rt4ksr_x2.mxai')
+    const model = compileRt4kSrModel(asset.model), device = executorDevice()
+    const store = uploadTensorStore(device, model, graphTensorNames(createRt4kSrGraph(model)))
+    const executor = Rt4kSrGraphExecutor.create({ device, model, tensorStore: store, ...(mode === 'reference' ? { deployConvolution: mode } : {}) })
+    try {
+      const frame = await executor.process({ createView: () => ({}) } as unknown as GPUTexture, 65, 67, 0, 1234)
+      if (frame.location !== 'gpu') throw new Error('Expected GPU output')
+      try {
+        expect([frame.width, frame.height, frame.timestamp]).toEqual([130, 134, 1234])
+        const dispatch = device.dispatches()
+        expect(dispatch).toHaveLength(15)
+        for (const pass of [4, 6, 8, 10, 12]) expect(dispatch[pass]).toEqual([mode === 'reference' ? 5 : 3, 5, 6])
+        for (const pass of [2, 3, 5, 7, 9, 11]) expect(dispatch[pass]).toEqual([5, 5, 6])
+        expect(dispatch[13]).toEqual([5, 5, 12]) // Upsample remains the reference convolution.
+        expect(device.queue.submit).toHaveBeenCalledOnce()
+      } finally { frame.release() }
+    } finally { executor.close(); store.close() }
+  })
+
   it('records the whole graph into a single submission', async () => {
     const { model } = await loadAsset('../assets/weights/rt4ksr/rt4ksr_x2.mxai')
     const device = executorDevice()
@@ -243,7 +264,94 @@ describe('real MXAI model graphs', () => {
     executor.close()
     store.close()
   })
+
+  it('reports wall costs and null GPU timestamps when the device lacks timestamp-query', async () => {
+    const { model } = await loadAsset('../assets/weights/rife/rife_v4.25.mxai')
+    const device = executorDevice(), graph = createRifeGraph(model)
+    const store = uploadTensorStore(device, model, new Set(graph.tensorNames), graph.derivedTensors)
+    const profiles: import('../src/index').RifeExecutionProfile[] = []
+    const executor = RifeGraphExecutor.create({ device, model, tensorStore: store, graph, onProfile: () => {}, onExecutionProfile: profile => profiles.push(profile) })
+    const source = { createView: () => ({}) } as unknown as GPUTexture
+    const result = await executor.process({ source0: source, source1: source, width: 65, height: 67, timestep: .125, timestamp: 2_300_000_000 })
+    expect(profiles).toHaveLength(1)
+    expect(profiles[0]?.gpuPassSumMs).toBeNull()
+    expect(profiles[0]?.gpuSpanMs).toBeNull()
+    expect(profiles[0]?.passes).toBe(graph.nodes.length)
+    expect(profiles[0]?.bindGroups).toBe(graph.nodes.length)
+    expect(profiles[0]?.parameterBytes).toBe(graph.nodes.length * 256)
+    expect(profiles[0]?.cpuRecordMs).toBeGreaterThanOrEqual(profiles[0]?.bindGroupMs ?? 0)
+    expect(result.frame.timestamp).toBe(2_300_000_000)
+    if (result.frame.location === 'gpu') result.frame.release()
+    executor.close(); store.close()
+  })
+
+  it.each(['rife', 'sr'] as const)('keeps %s process waiting and explicitly queues two independently owned full-model outputs', async (kind) => {
+    const { model } = await loadAsset(kind === 'rife' ? '../assets/weights/rife/rife_v4.25.mxai' : '../assets/weights/rt4ksr/rt4ksr_x2.mxai')
+    const device = executorDevice(), graph = kind === 'rife' ? createRifeGraph(model) : null
+    const store = graph ? uploadTensorStore(device, model, new Set(graph.tensorNames), graph.derivedTensors) : uploadTensorStore(device, model)
+    const executor = graph ? RifeGraphExecutor.create({ device, model, tensorStore: store, graph }) : Rt4kSrGraphExecutor.create({ device, model, tensorStore: store })
+    const source = { createView: () => ({}) } as unknown as GPUTexture
+    const fences = [completionFence(), completionFence(), completionFence()]
+    let nextFence = 0
+    device.queue.onSubmittedWorkDone.mockImplementation(() => fences[nextFence++]!.promise)
+    const run = async (queued: boolean, timestamp: number): Promise<import('../src/index').PipelineFrame> => {
+      if (executor instanceof RifeGraphExecutor) {
+        const request = { source0: source, source1: source, width: 65, height: 67, timestep: .5, timestamp }
+        return (await (queued ? executor.processQueued(request) : executor.process(request))).frame
+      }
+      return queued ? executor.processQueued(source, 65, 67, 0, timestamp) : executor.process(source, 65, 67, 0, timestamp)
+    }
+    let returned = false
+    const waiting = run(false, 0).then(frame => { returned = true; return frame })
+    for (let index = 0; index < 8; index++) await Promise.resolve()
+    expect(device.queue.submit).toHaveBeenCalledOnce()
+    expect(returned).toBe(false)
+    fences[0]!.resolve()
+    const normal = await waiting
+    const first = await run(true, 16667), second = await run(true, 33333)
+    try {
+      expect(first.completion).toBe(fences[1]!.promise)
+      expect(second.completion).toBe(fences[2]!.promise)
+      expect(device.queue.submit).toHaveBeenCalledTimes(3)
+      if (normal.location !== 'gpu' || first.location !== 'gpu' || second.location !== 'gpu') throw new Error('GPU output required')
+      expect(first.texture).not.toBe(second.texture)
+      expect([first.width, first.height]).toEqual(kind === 'rife' ? [65, 67] : [130, 134])
+      expect(second.timestamp).toBe(33333)
+    } finally {
+      fences[1]!.resolve(); fences[2]!.resolve()
+      await Promise.all([first.completion, second.completion])
+      for (const frame of [normal, first, second]) if (frame.location === 'gpu') frame.release()
+      executor.close(); store.close()
+    }
+  })
+
+  it('waits for the real fence before reporting a profiled processQueued completion', async () => {
+    const { model } = await loadAsset('../assets/weights/rife/rife_v4.25.mxai')
+    const device = executorDevice(), graph = createRifeGraph(model), fence = completionFence()
+    const store = uploadTensorStore(device, model, new Set(graph.tensorNames), graph.derivedTensors)
+    const profiles = vi.fn()
+    const executor = RifeGraphExecutor.create({ device, model, tensorStore: store, graph, onExecutionProfile: profiles })
+    device.queue.onSubmittedWorkDone.mockReturnValue(fence.promise)
+    const source = { createView: () => ({}) } as unknown as GPUTexture
+    let returned = false
+    const pending = executor.processQueued({ source0: source, source1: source, width: 65, height: 67, timestep: .5, timestamp: 0 })
+      .then(result => { returned = true; return result })
+    for (let index = 0; index < 8; index++) await Promise.resolve()
+    expect(returned).toBe(false); expect(profiles).not.toHaveBeenCalled()
+    fence.resolve()
+    const result = await pending
+    expect(profiles).toHaveBeenCalledOnce()
+    expect(result.frame.completion).toBe(fence.promise)
+    if (result.frame.location === 'gpu') result.frame.release()
+    executor.close(); store.close()
+  })
 })
+
+function completionFence(): { promise: Promise<void>; resolve(): void } {
+  let resolve!: () => void
+  const promise = new Promise<void>(done => { resolve = done })
+  return { promise, resolve }
+}
 
 function uploadDevice(): GPUDevice & { queue: { writeBuffer: ReturnType<typeof vi.fn> } } {
   return {

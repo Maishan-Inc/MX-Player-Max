@@ -77,6 +77,14 @@ export class PackedTexturePool {
     this.#slots.length = 0
   }
 
+  /** Only called between submissions when the input resolution changes. */
+  trimFree(): void {
+    for (let i = this.#slots.length - 1; i >= 0; i--) {
+      const slot = this.#slots[i]
+      if (slot && !slot.inUse) { slot.texture.destroy(); this.#slots.splice(i,1) }
+    }
+  }
+
   #create(width: number, height: number, groups: number): Slot {
     if (this.#slots.length >= this.#capacity) throw new Error('Packed texture pool capacity exceeded')
     const texture = this.#device.createTexture({

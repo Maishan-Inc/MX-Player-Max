@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
+import { readFile } from 'node:fs/promises'
+import { parseMxai } from '../src/assets/mxai'
 import {
   PackedTexturePool,
   TexturePool,
@@ -12,6 +14,27 @@ import {
 } from '../src/index'
 
 describe('postprocess quality hardening', () => {
+  it('rejects and releases completed SR output after reset, before accepting work in the new epoch', async () => {
+    const device = failingStageDevice()
+    let complete!: () => void
+    const fence = vi.spyOn(device.queue, 'onSubmittedWorkDone').mockImplementationOnce(() => new Promise<void>(resolve => { complete = resolve }))
+    const model = parseMxai(new Uint8Array(await readFile(new URL('../assets/weights/rt4ksr/rt4ksr_x2.mxai', import.meta.url))))
+    const stage: SpatialStage = new WebGpuSuperResolutionStage({ device, model })
+    const input = (timestamp: number): PipelineFrame => ({ ...gpuFrame(timestamp), texture: { createView: () => ({}) } as GPUTexture })
+    const pending = stage.process(input(0), 0)
+    stage.reset?.(1)
+    complete()
+    await expect(pending).rejects.toThrow('old epoch')
+    const submit = vi.spyOn(device.queue, 'submit')
+    const before = submit.mock.calls.length
+    await expect(stage.process(input(0), 0)).rejects.toThrow('old epoch')
+    expect(submit).toHaveBeenCalledTimes(before)
+    fence.mockResolvedValue(undefined)
+    const fresh = await stage.process(input(40_000), 1)
+    if (fresh.location === 'gpu') fresh.release()
+    stage.close()
+    expect(device.createdTextures.every(texture => texture.destroy.mock.calls.length === 1)).toBe(true)
+  })
   it('falls back cleanly when an injected stage fails', async () => {
     const frame = gpuFrame(0)
     const upstream = queue([frame])
@@ -35,7 +58,8 @@ describe('postprocess quality hardening', () => {
     const upstream = queue([frame])
     const events: AiPipelineEvent[] = []
     const device = failingStageDevice()
-    const stage = new WebGpuSuperResolutionStage({ device })
+    const model = parseMxai(new Uint8Array(await readFile(new URL('../assets/weights/rt4ksr/rt4ksr_x2.mxai', import.meta.url))))
+    const stage = new WebGpuSuperResolutionStage({ device, model })
     const pipeline = createAiPipeline({ upstream, superResolution: stage, initialTier: 'high', onEvent: (event) => events.push(event) })
 
     expect(await pipeline.frameAt(0, 0)).toBe(frame)
@@ -129,7 +153,7 @@ describe('postprocess quality hardening', () => {
     const events: AiPipelineEvent[] = []
     const pipeline = createAiPipeline({ upstream: queue([]), initialTier: 'high', governorOptions: { windowSize: 3 }, onEvent: (event) => events.push(event) })
     for (let index = 0; index < 3; index += 1) pipeline.governor.record(9, 10)
-    expect(events).toContainEqual({ type: 'qualitychange', previous: 'high', current: 'medium', reason: 'governor-tier-change' })
+    expect(events).toContainEqual({ type: 'qualitychange', previous: 'high', current: 'off', reason: 'governor-tier-change' })
   })
 
   it('drops and releases a temporal result from an obsolete seek epoch', async () => {
@@ -200,7 +224,8 @@ describe('postprocess quality hardening', () => {
     vi.stubGlobal('GPUShaderStage', { COMPUTE: 4 })
     try {
       const usages: number[] = []
-      const stage = new WebGpuSuperResolutionStage({ device: uploadRecordingDevice(usages) })
+      const model = parseMxai(new Uint8Array(await readFile(new URL('../assets/weights/rt4ksr/rt4ksr_x2.mxai', import.meta.url))))
+      const stage = new WebGpuSuperResolutionStage({ device: uploadRecordingDevice(usages), model })
       const frame = await stage.process({ location: 'cpu', frame: fakeVideoFrame(8, 4), timestamp: 0 }, 0)
       expect(frame.location).toBe('gpu')
       if (frame.location === 'gpu') frame.release()
@@ -231,7 +256,7 @@ function uploadRecordingDevice(usages: number[]): GPUDevice {
     createShaderModule: vi.fn(() => ({})),
     createBindGroupLayout: vi.fn(() => ({})),
     createPipelineLayout: vi.fn(() => ({})),
-    createComputePipeline: vi.fn(() => ({})),
+    createComputePipeline: vi.fn(() => ({ getBindGroupLayout: vi.fn(() => ({})) })),
     createBuffer: vi.fn(() => ({ destroy: vi.fn() })),
     createBindGroup: vi.fn(() => ({})),
     createTexture: vi.fn((descriptor: { usage: number }) => { usages.push(descriptor.usage); return texture() }),
@@ -274,7 +299,7 @@ function failingStageDevice(): GPUDevice & { createdTextures: Array<{ destroy: R
     createShaderModule: vi.fn(() => ({})),
     createBindGroupLayout: vi.fn(() => ({})),
     createPipelineLayout: vi.fn(() => ({})),
-    createComputePipeline: vi.fn(() => ({})),
+    createComputePipeline: vi.fn(() => ({ getBindGroupLayout: vi.fn(() => ({})) })),
     createBuffer: vi.fn(() => ({ destroy: vi.fn() })),
     createTexture: vi.fn(() => {
       const texture = { createView: vi.fn(() => ({})), destroy: vi.fn() }

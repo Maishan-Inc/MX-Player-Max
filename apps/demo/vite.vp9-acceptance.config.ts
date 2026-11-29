@@ -9,6 +9,9 @@ const publicEntry = (name: string): string => fileURLToPath(new URL(`../../packa
 // This server exists only for local browser acceptance. Its allowlist never enters Demo public,
 // Browser release, npm packages, Pages or Docker assets.
 const assets = new Map<string, { path: string; type: string }>([
+  ['/fixture/vp9-p0-audio-continuous.webm', { path: fileURLToPath(new URL('../../tests/media/generated/vp9/vp9-p0-opus-continuous-40s-attempt2.webm', import.meta.url)), type: 'video/webm' }],
+  ['/fixture/vp9-p0-audio.webm', { path: fileURLToPath(new URL('../../tests/media/fixtures/webm-vp9-p0-8bit-opus.webm', import.meta.url)), type: 'video/webm' }],
+  ['/fixture/vp9-p2-audio.webm', { path: fileURLToPath(new URL('../../tests/media/fixtures/webm-vp9-p2-10bit-opus.webm', import.meta.url)), type: 'video/webm' }],
   ['/fixture/vp9-p0.webm', { path: fileURLToPath(new URL('../../packages/decoder-wasm-vpx/tests/fixtures/webm-vp9-p0-8bit-641x359.webm', import.meta.url)), type: 'video/webm' }],
   ['/fixture/vp9-p2.webm', { path: fileURLToPath(new URL('../../packages/decoder-wasm-vpx/tests/fixtures/webm-vp9-p2-10bit-641x359.webm', import.meta.url)), type: 'video/webm' }],
   ['/wasm/libvpx-vp9-single.wasm', { path: fileURLToPath(new URL('../../packages/decoder-wasm-vpx/wasm/libvpx-vp9-single.wasm', import.meta.url)), type: 'application/wasm' }],
@@ -27,7 +30,7 @@ function serveRestrictedAcceptanceAssets(): Plugin {
           response.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
           response.setHeader('Cross-Origin-Embedder-Policy', 'require-corp')
         }
-        if (url.pathname === '/worker-entry.ts') {
+        if (/\.(?:ts|js)$/.test(url.pathname)) {
           response.setHeader('Cross-Origin-Embedder-Policy', 'require-corp')
           response.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
         }
@@ -56,6 +59,15 @@ export default defineConfig({
   resolve: {
     alias: {
       '@mx-player-max/types': publicEntry('types'),
+      '@mx-player-max/core': publicEntry('core'),
+      '@mx-player-max/sdk': publicEntry('sdk'),
+      '@mx-player-max/audio': publicEntry('audio'),
+      '@mx-player-max/decoder-webcodecs': publicEntry('decoder-webcodecs'),
+      '@mx-player-max/platform': publicEntry('platform'),
+      '@mx-player-max/postprocess': publicEntry('postprocess'),
+      '@mx-player-max/renderers': publicEntry('renderers'),
+      '@mx-player-max/strategy': publicEntry('strategy'),
+      '@mx-player-max/subtitles': publicEntry('subtitles'),
       '@mx-player-max/capabilities': publicEntry('capabilities'),
       '@mx-player-max/demux': publicEntry('demux'),
       '@mx-player-max/decoder-wasm': publicEntry('decoder-wasm'),

@@ -6,5 +6,5 @@
     "noEmit": true,
     "types": ["@webgpu/types"]
   },
-  "include": ["harness.ts", "worker-entry.ts"]
+  "include": ["harness.ts", "worker-entry.ts", "sdk-harness.ts", "pixels-harness.ts"]
 }

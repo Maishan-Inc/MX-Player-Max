@@ -1,4 +1,4 @@
-import type { DemuxPacket, EngineError } from '@mx-player-max/types'
+import type { DemuxPacket, EngineError, Micros } from '@mx-player-max/types'
 import type {
   VideoDecoderAdapterCallbacks,
   VideoDecoderAdapterLike,
@@ -72,7 +72,10 @@ export interface EncodedAudioChunkFactory {
 }
 
 export interface AudioDecoderAdapterCallbacks {
-  onData(data: AudioData, epoch: number): void
+  /** A codec consumed a complete preroll packet without producing AudioData. */
+  onSkippedPacket?(epoch: number): void
+  /** Opus preserves the source packet timeline even if the runtime rewrites AudioData timestamps. */
+  onData(data: AudioData, epoch: number, sourceTimestamp?: Micros): void
   onError(error: EngineError, epoch: number): void
   onDequeue(epoch: number): void
 }

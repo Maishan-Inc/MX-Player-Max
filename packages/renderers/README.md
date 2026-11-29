@@ -1,6 +1,6 @@
 # @mx-player-max/renderers
 
-`@mx-player-max/renderers` 只消费标准 `VideoFrame`，不依赖 demux、decoder、core、audio 或 UI。它提供固定资源预算的 WebGPU、WebGL2 和 Canvas2D backend，以及保持旧 `VideoRenderer`/`RendererFactory` 入口兼容的 `ManagedVideoRenderer`。
+`@mx-player-max/renderers` 消费标准 `VideoFrame`，WebGPU同时接受统一的`GpuVideoFrame`，不依赖 demux、decoder、core、audio 或 UI。它提供固定资源预算的 WebGPU、WebGL2 和 Canvas2D backend，以及保持旧 `VideoRenderer`/`RendererFactory` 入口兼容的 `ManagedVideoRenderer`。
 
 ## Backend selection
 
@@ -34,6 +34,10 @@ VideoFrame `colorSpace` metadata is used when present. SDR BT.709/sRGB and full/
 The bounded filter set is `none`, `grayscale`, `brightness`, `contrast`, and `saturate`. Amounts are finite and clamped (`grayscale` 0..1, other filters 0..4). Invalid kinds/amounts return `RENDERER_FILTER_UNSUPPORTED`. `VideoTransformOptions` supports crop, contain/cover/fill, rotation, output size and DPR. No dynamic or unbounded shader code is generated.
 
 WebGPU uploads with `copyExternalImageToTexture` and submits one fixed pipeline. WebGL2 uploads with `texImage2D` to one reusable texture and fixed GLSL resources. Canvas2D uses `drawImage(VideoFrame, ...)` with save/restore and CSS filters. None of the paths performs GPU-to-CPU pixel readback.
+
+`renderTexture(frame)` accepts an `rgba8unorm` texture with a top-left origin and positive dimensions within the texture and device limits. It validates crop bounds, writes the same crop/filter/rotation/fit uniforms as `render(VideoFrame)`, and releases the supplied frame once on success or failure. The first GPU frame requires no earlier VideoFrame upload. Both paths use the same upright texture coordinates.
+
+Shader compilation and resource validation finish before initialization succeeds; invalid shaders return `RENDERER_SHADER_FAILED`. The Chrome pixel gate is `scripts/quality/webgpu-renderer-pixels.mjs`: six actual canvas readbacks cover first GPU input, odd source size, rotation, VideoFrame, mixed inputs, and crop/brightness at the fixed1LSB threshold. COPY_SRC/readback exists only in that acceptance tool. Firefox and physical Safari pixel acceptance remain independent.
 
 ## Loss and cleanup
 

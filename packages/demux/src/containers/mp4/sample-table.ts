@@ -65,7 +65,11 @@ function expandTiming(table: Mp4TrackTable, limits: DemuxLimits): { dts: number[
   const durations: number[] = []
   let current = 0
   for (const entry of table.timeToSample) {
-    if (entry.count <= 0 || entry.delta <= 0) throw new DemuxError(ErrorCodes.CONTAINER_INVALID, 'stts entries must have positive count and delta')
+    // ISO BMFF permits zero decode-time deltas, including encoder tail samples.
+    // Expansion is bounded by stsz, so a zero delta cannot stall this loop.
+    if (!Number.isSafeInteger(entry.count) || entry.count <= 0 || !Number.isSafeInteger(entry.delta) || entry.delta < 0) {
+      throw new DemuxError(ErrorCodes.CONTAINER_INVALID, 'stts entries require positive counts and non-negative deltas')
+    }
     for (let index = 0; index < entry.count; index += 1) {
       if (dts.length >= sampleCount) throw new DemuxError(ErrorCodes.CONTAINER_INVALID, 'stts contains more samples than stsz')
       dts.push(current)

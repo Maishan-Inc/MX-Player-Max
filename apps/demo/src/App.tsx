@@ -252,7 +252,8 @@ export default function App() {
       intent,
       native: { preload: 'metadata' as const, crossOrigin: 'anonymous' as const },
       subtitles: { enabled: true },
-      ...(renderer === null ? {} : { customVideo: { renderer } }),
+      ...(renderer === null ? {} : { customVideo: { renderer, hardwareAcceleration: 'no-preference' as const, maxDecodedFrames: 12 } }),
+      ...(renderer !== 'webgpu' ? {} : { aiPostProcess: { interpolation: 'auto' as const, superResolution: 'x2' as const, maxTier: 'high' as const, frameBudgetRatio: 0.8, allowDegradation: false } }),
       ...(aiModelBaseUrl === undefined ? {} : { aiModelBaseUrl }),
     }
   }, [source, renderMode, aiModelBaseUrl])

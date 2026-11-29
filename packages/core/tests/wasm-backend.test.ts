@@ -10,8 +10,11 @@ import type {
   MediaDescriptor,
   PlaybackSelection,
   StrategyEvaluation,
+  WasmVideoDecoderRegistration,
+  WasmVideoDecoderFactoryContext,
 } from '@mx-player-max/types'
 import type { VideoDecoderAdapterCallbacks, VideoDecoderAdapterLike } from '@mx-player-max/decoder-worker'
+import { ErrorCodes } from '@mx-player-max/types'
 import type { CustomMediaPipeline, CustomMediaPipelineOptions } from '../src/index'
 import { FakeVideo } from './fake-video'
 
@@ -80,7 +83,11 @@ vi.mock('@mx-player-max/platform', () => ({ createPlatformPolicy: () => ({ adjus
 vi.mock('@mx-player-max/strategy', () => ({
   createStrategyEngine: () => ({
     evaluate(_media: MediaDescriptor, intent: PlaybackSelection['intent'], context: CapabilityContext): StrategyEvaluation {
-      const rankedCandidates = context.wasmDecoders?.length ? [mocks.webCodecs, mocks.wasm] : [mocks.webCodecs]
+      const videoCodec = context.media.query.video?.codec ?? null
+      const audioCodec = context.media.query.audio?.codec ?? null
+      const webCodecs = { ...mocks.webCodecs, videoCodec, audioCodec }
+      const wasm = { ...mocks.wasm, videoCodec, audioCodec, ...(audioCodec !== null ? { audioBackend: 'webcodecs' as const } : {}) }
+      const rankedCandidates = context.wasmDecoders?.length ? [webCodecs, wasm] : [webCodecs]
       return {
         baseCandidates: rankedCandidates,
         adjustments: [],
@@ -108,18 +115,71 @@ vi.mock('@mx-player-max/decoder-wasm-vpx', async (importOriginal) => {
       return actual.createLibvpxVp8Plugin(...args)
     },
     WorkerLibvpxVp8DecoderAdapter: FakeWorkerDecoder,
+    createLibvpxVp8Registration: () => ({ ...actual.createLibvpxVp8Registration(), create: (options: { callbacks: VideoDecoderAdapterCallbacks }) => new FakeWorkerDecoder(options) }),
   }
 })
 
 import { createMediaEngine } from '../src/index'
+import { createLibvpxVp9Registration } from '@mx-player-max/decoder-wasm-vpx'
 
 afterEach(() => {
   mocks.contexts.splice(0)
   vi.clearAllMocks()
   vi.unstubAllGlobals()
+  mocks.media.tracks = [{ id: 1, kind: 'video', codecId: 'V_VP8', codec: 'vp8', width: 640, height: 360, frameRate: 30 }]
+  mocks.report.query.video = { codec: 'vp8', codedWidth: 640, codedHeight: 360, framerate: 30 }
+  mocks.report.query.audio = null
+  mocks.report.webCodecs.audio = { status: 'unknown', reasons: ['track-absent'], configPresent: false }
+  mocks.snapshot.webCodecsAudio = false
 })
 
 describe('MediaEngine approved WASM backend', () => {
+  it('does not select an explicitly supplied restricted VP9 factory in production', async () => {
+    const registration = createLibvpxVp9Registration()
+    mocks.media.tracks = [{ id: 1, kind: 'video', codecId: 'V_VP9', codec: 'vp09.00.21.08', width: 641, height: 359 }]
+    mocks.report.query.video = { codec: 'vp09.00.21.08', codedWidth: 641, codedHeight: 359, framerate: 30 }
+    const engine = createMediaEngine({ createCustomPipeline: options => new TestPipeline(true).attach(options) })
+    try {
+      await expect(engine.load({ ...loadOptions('https://assets.example.test/wasm/'), wasmVideoDecoders: [registration] })).rejects.toMatchObject({ code: ErrorCodes.STRATEGY_ALL_CANDIDATES_FAILED })
+      expect(mocks.contexts[0]?.wasmDecoders).toEqual([])
+      expect(mocks.createWorker).not.toHaveBeenCalled()
+    } finally { engine.close() }
+  })
+
+  it.each([['vp09.00.21.08', '0', 8, false], ['vp09.02.21.10', '2', 10, true]] as const)('atomically uses the public %s factory with real metadata and mixed audio=%s in internal acceptance', async (codec, profile, bitDepth, audio) => {
+    const base = createLibvpxVp9Registration()
+    const create = vi.fn((_context: WasmVideoDecoderFactoryContext) => ({ decodeQueueSize: 0, configure: vi.fn(async () => undefined), decode: vi.fn(), flush: vi.fn(async () => undefined), reset: vi.fn(async () => undefined), close: vi.fn() }))
+    const registration: WasmVideoDecoderRegistration = { ...base, create }
+    mocks.media.tracks = [{ id: 1, kind: 'video', codecId: 'V_VP9', codec, profile, bitDepth, width: 641, height: 359 }]
+    mocks.report.query.video = { codec, codedWidth: 641, codedHeight: 359, framerate: 30 }
+    if (audio) {
+      mocks.media.tracks.push({ id: 2, kind: 'audio', codecId: 'A_OPUS', codec: 'opus', sampleRate: 48_000, channels: 2 })
+      mocks.report.query.audio = { codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 }
+      mocks.report.webCodecs.audio = { status: 'supported', reasons: ['actual-probe'], configPresent: true }
+      mocks.snapshot.webCodecsAudio = true
+    }
+    const order: string[] = [], pipelines: TestPipeline[] = [], errors = vi.fn(), changes = vi.fn()
+    const engine = createMediaEngine({ wasmReviewGate: () => true, createCustomPipeline(options) {
+      const pipeline = new TestPipeline(pipelines.length === 0, order)
+      pipelines.push(pipeline)
+      return pipeline.attach(options)
+    } })
+    engine.on('error', errors)
+    engine.on('backendchange', changes)
+    try {
+      await engine.load({ ...loadOptions('https://assets.example.test/wasm/'), wasmVideoDecoders: [registration] })
+      expect(order).toEqual(['initialize:webcodecs', 'close:webcodecs', 'initialize:wasm'])
+      expect(create).toHaveBeenCalledOnce()
+      expect(create.mock.calls[0]?.[0]).toMatchObject({ track: { codec, profile, bitDepth, width: 641, height: 359 } })
+      expect(engine.selection?.backend).toMatchObject({ kind: 'wasm', videoCodec: codec, ...(audio ? { audioBackend: 'webcodecs' } : {}) })
+      expect(registration.review).toBe('restricted')
+      const previous = pipelines[0]
+      expect(previous?.options.callbacks.isActive()).toBe(false)
+      previous?.options.callbacks.onEvent({ type: 'error', error: { code: 'STALE_CANDIDATE', message: 'old', recoverable: false } })
+      expect(errors).not.toHaveBeenCalled()
+      expect(changes).toHaveBeenCalledOnce()
+    } finally { engine.close() }
+  })
   it('does not register a WASM declaration without an asset base URL', async () => {
     const pipeline = new TestPipeline()
     const engine = createMediaEngine({ createCustomPipeline: (options) => pipeline.attach(options) })

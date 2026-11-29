@@ -1,0 +1,325 @@
+[
+  {
+    "variant": "single",
+    "sha256": "dd0284db79c8bdd0dad7f27a747247c5347f4bdd7898467e3ce63a1f7d10728a",
+    "sizeBytes": 425978,
+    "imports": [],
+    "exports": [
+      {
+        "name": "memory",
+        "kind": "memory"
+      },
+      {
+        "name": "mxwf_abi_version",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_alloc",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_free",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_create",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_decode",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_flush",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_reset",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_receive_frame",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_frame_release",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_destroy",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_debug_live_frames",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_debug_live_bytes",
+        "kind": "function"
+      },
+      {
+        "name": "__indirect_function_table",
+        "kind": "table"
+      },
+      {
+        "name": "_initialize",
+        "kind": "function"
+      }
+    ],
+    "initialized": true
+  },
+  {
+    "variant": "simd",
+    "sha256": "d2fe4d465dc2a21b85dde67a3b9b50b930e588d1e45231105eb1df04b47bd50b",
+    "sizeBytes": 469035,
+    "imports": [],
+    "exports": [
+      {
+        "name": "memory",
+        "kind": "memory"
+      },
+      {
+        "name": "mxwf_abi_version",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_alloc",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_free",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_create",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_decode",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_flush",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_reset",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_receive_frame",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_frame_release",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_destroy",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_debug_live_frames",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_debug_live_bytes",
+        "kind": "function"
+      },
+      {
+        "name": "__indirect_function_table",
+        "kind": "table"
+      },
+      {
+        "name": "_initialize",
+        "kind": "function"
+      }
+    ],
+    "initialized": true
+  },
+  {
+    "variant": "threaded",
+    "sha256": "3bef7bf9647c8cb1db03c2a709508e9d5cb13c0b2fdefab0530b71304d04dbe0",
+    "sizeBytes": 440007,
+    "imports": [
+      {
+        "module": "wasi_snapshot_preview1",
+        "name": "clock_time_get",
+        "kind": "function"
+      },
+      {
+        "module": "env",
+        "name": "_emscripten_receive_on_main_thread_js",
+        "kind": "function"
+      },
+      {
+        "module": "env",
+        "name": "_emscripten_init_main_thread_js",
+        "kind": "function"
+      },
+      {
+        "module": "env",
+        "name": "_emscripten_thread_mailbox_await",
+        "kind": "function"
+      },
+      {
+        "module": "env",
+        "name": "_emscripten_thread_set_strongref",
+        "kind": "function"
+      },
+      {
+        "module": "env",
+        "name": "emscripten_exit_with_live_runtime",
+        "kind": "function"
+      },
+      {
+        "module": "env",
+        "name": "emscripten_check_blocking_allowed",
+        "kind": "function"
+      },
+      {
+        "module": "env",
+        "name": "__pthread_create_js",
+        "kind": "function"
+      },
+      {
+        "module": "env",
+        "name": "_emscripten_thread_cleanup",
+        "kind": "function"
+      },
+      {
+        "module": "wasi_snapshot_preview1",
+        "name": "proc_exit",
+        "kind": "function"
+      },
+      {
+        "module": "env",
+        "name": "emscripten_num_logical_cores",
+        "kind": "function"
+      },
+      {
+        "module": "env",
+        "name": "_emscripten_notify_mailbox_postmessage",
+        "kind": "function"
+      },
+      {
+        "module": "wasi_snapshot_preview1",
+        "name": "fd_write",
+        "kind": "function"
+      },
+      {
+        "module": "env",
+        "name": "memory",
+        "kind": "memory"
+      }
+    ],
+    "exports": [
+      {
+        "name": "mxwf_abi_version",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_alloc",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_free",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_create",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_decode",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_flush",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_reset",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_receive_frame",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_frame_release",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_decoder_destroy",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_debug_live_frames",
+        "kind": "function"
+      },
+      {
+        "name": "mxwf_debug_live_bytes",
+        "kind": "function"
+      },
+      {
+        "name": "__indirect_function_table",
+        "kind": "table"
+      },
+      {
+        "name": "_emscripten_tls_init",
+        "kind": "function"
+      },
+      {
+        "name": "pthread_self",
+        "kind": "function"
+      },
+      {
+        "name": "_initialize",
+        "kind": "function"
+      },
+      {
+        "name": "_emscripten_thread_init",
+        "kind": "function"
+      },
+      {
+        "name": "_emscripten_thread_crashed",
+        "kind": "function"
+      },
+      {
+        "name": "_emscripten_run_js_on_main_thread",
+        "kind": "function"
+      },
+      {
+        "name": "_emscripten_thread_free_data",
+        "kind": "function"
+      },
+      {
+        "name": "_emscripten_thread_exit",
+        "kind": "function"
+      },
+      {
+        "name": "_emscripten_check_mailbox",
+        "kind": "function"
+      },
+      {
+        "name": "emscripten_stack_set_limits",
+        "kind": "function"
+      },
+      {
+        "name": "_emscripten_stack_restore",
+        "kind": "function"
+      },
+      {
+        "name": "_emscripten_stack_alloc",
+        "kind": "function"
+      },
+      {
+        "name": "emscripten_stack_get_current",
+        "kind": "function"
+      }
+    ],
+    "initialized": false,
+    "failure": "TypeError: WebAssembly.instantiate(): Import #0 \"wasi_snapshot_preview1\": module is not an object or function"
+  }
+]

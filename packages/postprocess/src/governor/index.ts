@@ -20,7 +20,10 @@ export interface FrameBudgetGovernor {
    * Run a micro-benchmark at the given resolution to pick a starting tier.
    * Called once after the pipeline initialises.
    */
-  calibrate(device: GPUDevice, width: number, height: number): Promise<AiQualityTier>
+  calibrate(device: GPUDevice, width: number, height: number, benchmark?: (tier: AiQualityTier) => Promise<number>, budgetMs?: number, budgetForTier?: (tier: AiQualityTier) => number): Promise<AiQualityTier>
+  readonly recoveryTier?: AiQualityTier | null
+  setLowTierAvailable?(available: boolean): void
+  recordRecovery?(stageMs: number, budgetMs: number): void
 
   /**
    * Record the time spent on frame generation for the sliding window.
@@ -51,6 +54,7 @@ export interface FrameBudgetGovernorOptions {
   readonly windowSize?: number
   readonly recoveryMs?: number
   readonly recoveryCooldownMs?: number
+  readonly stageWorkloadPolicy?: boolean
 }
 
 const TIER_ORDER: readonly AiQualityTier[] = ['off', 'low', 'medium', 'high', 'ultra']
@@ -61,6 +65,7 @@ export class DefaultFrameBudgetGovernor implements FrameBudgetGovernor {
   readonly #recoveryMs: number
   readonly #recoveryCooldownMs: number
   readonly #listeners = new Set<(tier: AiQualityTier) => void>()
+  readonly #stageWorkloadPolicy: boolean
   #tier: AiQualityTier
   #maxTier: AiQualityTier
   #samples: number[] = []
@@ -68,9 +73,12 @@ export class DefaultFrameBudgetGovernor implements FrameBudgetGovernor {
   #lastRecoveryAt = Number.NEGATIVE_INFINITY
   #frozen = false
   #closed = false
+  #lowTierAvailable = true
+  #deviceLost = false
 
   constructor(options: FrameBudgetGovernorOptions = {}) {
     this.#now = options.now ?? (() => typeof performance === 'undefined' ? Date.now() : performance.now())
+    this.#stageWorkloadPolicy = options.stageWorkloadPolicy === true
     this.#windowSize = clampInteger(options.windowSize ?? 30, 3, 120)
     this.#recoveryMs = Math.max(1, options.recoveryMs ?? 10_000)
     this.#recoveryCooldownMs = Math.max(1, options.recoveryCooldownMs ?? 30_000)
@@ -80,6 +88,21 @@ export class DefaultFrameBudgetGovernor implements FrameBudgetGovernor {
   }
 
   get tier(): AiQualityTier { return this.#tier }
+  setLowTierAvailable(available: boolean): void { this.#lowTierAvailable = available }
+  get recoveryTier(): AiQualityTier | null {
+    if (this.#frozen || this.#closed || this.#deviceLost || this.#tier === this.#maxTier) return null
+    return this.#tier === 'off' && this.#lowTierAvailable ? 'low' : this.#maxTier
+  }
+  recordRecovery(stageMs: number, budgetMs: number): void {
+    if (this.recoveryTier === null || !Number.isFinite(stageMs) || stageMs < 0 || budgetMs <= 0) return
+    const now = this.#now()
+    if (stageMs / budgetMs >= 0.5) { this.#underBudgetSince = null; return }
+    this.#underBudgetSince ??= now
+    if (now - this.#underBudgetSince >= this.#recoveryMs && now - this.#lastRecoveryAt >= this.#recoveryCooldownMs) {
+      this.#setTier(this.recoveryTier)
+      this.#lastRecoveryAt = now
+    }
+  }
 
   get onTierChange(): (listener: (tier: AiQualityTier) => void) => () => void {
     return (listener) => {
@@ -88,7 +111,22 @@ export class DefaultFrameBudgetGovernor implements FrameBudgetGovernor {
     }
   }
 
-  async calibrate(_device: GPUDevice, _width: number, _height: number): Promise<AiQualityTier> {
+  async calibrate(device: GPUDevice, width: number, height: number, benchmark?: (tier: AiQualityTier) => Promise<number>, budgetMs = 10, budgetForTier?: (tier: AiQualityTier) => number): Promise<AiQualityTier> {
+    if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) throw new Error('Invalid calibration dimensions')
+    if (!benchmark) throw new Error('Calibration requires actual model inference')
+    const candidates = this.#stageWorkloadPolicy && this.#lowTierAvailable && tierIndex(this.#maxTier) > tierIndex('low') ? [this.#maxTier, 'low' as const] : [this.#maxTier]
+    let selected: AiQualityTier = 'off'
+    for (const candidate of candidates) {
+      for (let i = 0; i < 3; i += 1) { await benchmark(candidate); await device.queue.onSubmittedWorkDone() }
+      const samples: number[] = []
+      for (let i = 0; i < 7; i += 1) { samples.push(await benchmark(candidate)); await device.queue.onSubmittedWorkDone() }
+      const median = samples.sort((a, b) => a - b)[3] ?? Infinity
+      const budget = budgetForTier?.(candidate) ?? budgetMs
+      if (median === Infinity) continue
+      if (!Number.isFinite(median) || median < 0 || !Number.isFinite(budget) || budget <= 0) throw new Error('Invalid calibration measurement')
+      if (median <= budget * 0.85) { selected = candidate; break }
+    }
+    this.#setTier(selected)
     return this.#tier
   }
 
@@ -97,14 +135,17 @@ export class DefaultFrameBudgetGovernor implements FrameBudgetGovernor {
     this.#samples.push(Math.max(0, stageMs / budgetMs))
     if (this.#samples.length > this.#windowSize) this.#samples.shift()
     if (this.#samples.length < this.#windowSize) return
-    const median = [...this.#samples].sort((left, right) => left - right)[Math.floor(this.#samples.length / 2)] ?? 0
+    // A cadence cycle contains cheap decoded endpoints and expensive synthesized
+    // phases. Its average cost determines throughput; a median of just one kind
+    // would either hide the work or wrongly disable a sustainable cadence.
+    const median = this.#stageWorkloadPolicy ? this.#samples.reduce((sum, value) => sum + value, 0) / this.#samples.length : [...this.#samples].sort((left, right) => left - right)[Math.floor(this.#samples.length / 2)] ?? 0
     const now = this.#now()
     if (median > 0.85) {
       this.#underBudgetSince = null
       this.#degrade('budget-exceeded')
       return
     }
-    if (median < 0.5) {
+    if (median < 0.5 && !this.#stageWorkloadPolicy) {
       this.#underBudgetSince ??= now
       if (now - this.#underBudgetSince >= this.#recoveryMs && now - this.#lastRecoveryAt >= this.#recoveryCooldownMs) {
         this.#recover('budget-recovered')
@@ -118,16 +159,18 @@ export class DefaultFrameBudgetGovernor implements FrameBudgetGovernor {
 
   freeze(): void { this.#frozen = true; this.#samples = []; this.#underBudgetSince = null }
   resume(): void { this.#frozen = false; this.#samples = []; this.#underBudgetSince = null }
-  setDeviceLost(): void { this.#setTier('off') }
+  setDeviceLost(): void { this.#deviceLost = true; this.#setTier('off') }
   close(): void { this.#closed = true; this.#listeners.clear(); this.#samples = [] }
 
   #degrade(_reason: string): void {
     if (this.#tier === 'off') return
+    if (this.#stageWorkloadPolicy) { this.#setTier(this.#tier === 'low' || !this.#lowTierAvailable ? 'off' : 'low'); return }
     this.#setTier(TIER_ORDER[Math.max(0, tierIndex(this.#tier) - 1)] ?? 'off')
   }
 
   #recover(_reason: string): void {
     if (tierIndex(this.#tier) >= tierIndex(this.#maxTier)) return
+    if (this.#stageWorkloadPolicy) { this.#setTier(this.#tier === 'off' ? 'low' : this.#maxTier); return }
     this.#setTier(TIER_ORDER[tierIndex(this.#tier) + 1] ?? this.#maxTier)
   }
 

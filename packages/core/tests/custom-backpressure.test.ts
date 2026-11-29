@@ -2,6 +2,121 @@ import { describe, expect, it, vi } from 'vitest'
 import { createCustomHarness, packet } from './custom-fakes'
 
 describe('CustomMediaPipeline backpressure', () => {
+  it('renews bounded audio lookahead after real PCM consumption while the same video packet remains blocked', async () => {
+    const audio = (timestamp: number) => packet(timestamp, { trackId: 2, kind: 'audio', duration: 20_000 })
+    const harness = createCustomHarness({ audio: true,
+      customAudio: { startBufferDuration: 10_000, lowWaterMark: 0 },
+      customVideo: { maxDecodedFrames: 3, lowWaterMark: 1 }, responses: [
+        { packets: [audio(0), packet(0), packet(33_333, { keyframe: false }), packet(66_666, { keyframe: false })], endOfStream: false },
+        { packets: [packet(100_000, { keyframe: false }), audio(20_000)], endOfStream: false },
+        { packets: [packet(133_333, { keyframe: false }), audio(40_000)], endOfStream: false },
+        { packets: [packet(166_666, { keyframe: false }), audio(60_000)], endOfStream: false },
+      ] })
+    try {
+      await harness.pipeline.initialize(); await harness.pipeline.play()
+      await vi.waitFor(() => expect(harness.pipeline.stats.queuedFrames).toBe(3))
+      for (const expected of [2, 3, 4]) {
+        harness.audioOutput()?.consume(960)
+        await vi.waitFor(() => expect(harness.audioDecoder()?.decoded).toHaveLength(expected))
+        expect(harness.decoder().decoded).toHaveLength(3)
+        expect(harness.pipeline.stats.queuedFrames).toBe(3)
+      }
+      expect(harness.demux.read).toHaveBeenCalledTimes(4)
+      expect(harness.audioDecoder()?.decoded.map(value => value.packet.timestamp)).toEqual([0, 20_000, 40_000, 60_000])
+      expect(harness.pipeline.audioStats?.underruns).toBe(0)
+      expect(harness.events.some(event => event.type === 'error')).toBe(false)
+    } finally { harness.pipeline.close() }
+  })
+  it('retains a compressed delta packet while pause releases video backpressure', async () => {
+    const harness=createCustomHarness({customVideo:{maxDecodedFrames:1,lowWaterMark:0},responses:[{packets:[packet(0),packet(33_333,{keyframe:false}),packet(66_666,{keyframe:false})],endOfStream:false}]})
+    try {
+      await harness.pipeline.initialize();await harness.pipeline.play()
+      await vi.waitFor(()=>expect(harness.pipeline.stats.queuedFrames).toBe(1))
+      harness.pipeline.pause()
+      const first=await harness.pipeline.readVideoFrame();first?.frame.close()
+      await new Promise(resolve=>setTimeout(resolve,0))
+      await harness.pipeline.play()
+      await vi.waitFor(()=>expect(harness.decoder().decoded).toHaveLength(2))
+      expect(harness.decoder().decoded.map(entry=>entry.packet.timestamp)).toEqual([0,33_333])
+      const second=await harness.pipeline.readVideoFrame();second?.frame.close()
+      await vi.waitFor(()=>expect(harness.decoder().decoded).toHaveLength(3))
+      expect(harness.decoder().decoded.map(entry=>entry.packet.timestamp)).toEqual([0,33_333,66_666])
+    } finally {harness.pipeline.close()}
+  })
+  for (const sameResponse of [false, true]) {
+    it(`refills underrun audio past a full video queue (${sameResponse ? 'pending packet' : 'next read'}) without exceeding capacity`, async () => {
+      const audio = packet(0, { trackId: 2, kind: 'audio', duration: 20_000 })
+      const initial = [audio, packet(0), packet(33_333, { keyframe: false }), packet(66_666, { keyframe: false })]
+      const refill = [packet(100_000, { keyframe: false }), { ...audio, timestamp: 20_000 }]
+      const harness = createCustomHarness({
+        audio: true, customAudio: { startBufferDuration: 10_000, lowWaterMark: 0 },
+        customVideo: { maxDecodedFrames: 3, lowWaterMark: 1 },
+        responses: sameResponse
+          ? [{ packets: [...initial, ...refill], endOfStream: false }]
+          : [{ packets: initial, endOfStream: false }, { packets: refill, endOfStream: false }],
+      })
+      try {
+        await harness.pipeline.initialize()
+        await harness.pipeline.play()
+        await vi.waitFor(() => expect(harness.pipeline.stats.queuedFrames).toBe(3))
+        expect(harness.decoder().decoded).toHaveLength(3)
+        expect(harness.audioDecoder()?.decoded).toHaveLength(1)
+        harness.audioOutput()?.consume()
+        harness.audioOutput()?.underrun()
+        await vi.waitFor(() => expect(harness.audioDecoder()?.decoded).toHaveLength(2))
+        expect(harness.decoder().decoded).toHaveLength(3)
+        expect(harness.pipeline.stats.queuedFrames).toBe(3)
+        expect(harness.demux.read.mock.calls.length).toBeLessThanOrEqual(2)
+        harness.audioOutput()?.consume()
+        const frame = await harness.pipeline.readVideoFrame()
+        frame?.frame.close()
+        await vi.waitFor(() => expect(harness.decoder().decoded).toHaveLength(4))
+        expect(harness.decoder().decoded.map((entry) => entry.packet.timestamp)).toEqual([0, 33_333, 66_666, 100_000])
+        expect(harness.pipeline.stats.queuedFrames).toBe(3)
+        expect(harness.events.some((event) => event.type === 'error')).toBe(false)
+      } finally { harness.pipeline.close() }
+    })
+  }
+
+  it('stops compressed lookahead after one additional response without audio', async () => {
+    const harness = createCustomHarness({ audio: true, customAudio: { startBufferDuration: 0 },
+      customVideo: { maxDecodedFrames: 1, lowWaterMark: 0 }, responses: [
+        { packets: [packet(0), packet(33_333, { keyframe: false })], endOfStream: false },
+        { packets: [packet(66_666, { keyframe: false })], endOfStream: false },
+        { packets: [packet(99_999, { keyframe: false })], endOfStream: false },
+      ],
+    })
+    try {
+      await harness.pipeline.initialize()
+      await harness.pipeline.play()
+      await vi.waitFor(() => expect(harness.demux.read).toHaveBeenCalledTimes(2))
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(harness.demux.read).toHaveBeenCalledTimes(2)
+      harness.audioOutput()?.consume(0)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(harness.demux.read).toHaveBeenCalledTimes(2)
+      expect(harness.pipeline.stats.queuedFrames).toBe(1)
+    } finally { harness.pipeline.close() }
+  })
+
+  it('rejects compressed lookahead beyond the total Worker byte budget', async () => {
+    const harness = createCustomHarness({ audio: true, customAudio: { startBufferDuration: 0 },
+      customVideo: { maxDecodedFrames: 1, lowWaterMark: 0 }, responses: [
+        { packets: [packet(0), packet(33_333, { keyframe: false, data: new Uint8Array(16 * 1024 * 1024) })], endOfStream: false },
+        { packets: [packet(66_666, { keyframe: false, data: new Uint8Array(16 * 1024 * 1024 + 1) })], endOfStream: false },
+      ],
+    })
+    try {
+      await harness.pipeline.initialize()
+      await harness.pipeline.play()
+      await vi.waitFor(() => expect(harness.events.find((event) => event.type === 'error')).toMatchObject({
+        type: 'error', error: { code: 'WEBCODECS_WORKER_FAILED', recoverable: false },
+      }))
+      expect(harness.decoder().decoded).toHaveLength(1)
+      expect(harness.demux.read).toHaveBeenCalledTimes(2)
+    } finally { harness.pipeline.close() }
+  })
+
   it('stops Demux reads at the high watermark and resumes at the low watermark', async () => {
     const responses = Array.from({ length: 6 }, (_, index) => ({
       packets: [packet(index * 10, { keyframe: index === 0, duration: 10 })], endOfStream: false,

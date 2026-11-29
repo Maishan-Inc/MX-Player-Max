@@ -6,13 +6,7 @@ import {
 } from '@mx-player-max/capabilities'
 import { createRangeLoader, probeContainer, type RangeLoader } from '@mx-player-max/demux'
 import { WEBCODECS_CODEC_SCOPE } from '@mx-player-max/decoder-webcodecs'
-import { createWasmDecoderRegistry, resolveWasmAssetUrl } from '@mx-player-max/decoder-wasm'
-import {
-  createLibvpxVp8Plugin,
-  createLibvpxVp8VideoDecoderConfig,
-  describeWasmFrameOutput,
-  WorkerLibvpxVp8DecoderAdapter,
-} from '@mx-player-max/decoder-wasm-vpx'
+import { describeWasmFrameOutput } from '@mx-player-max/decoder-wasm-vpx'
 import { createPlatformPolicy } from '@mx-player-max/platform'
 import { createStrategyEngine } from '@mx-player-max/strategy'
 import { createRenderer } from '@mx-player-max/renderers'
@@ -54,7 +48,7 @@ import type {
   PlaybackDecisionTrace,
   StrategyEvaluation,
   TrackInfo,
-  WasmDecoderDeclaration,
+  WasmVideoDecoderRegistration,
   PlaybackChangeReason,
   MediaPreviewImage,
   MediaPreviewRequest,
@@ -63,9 +57,11 @@ import type {
 } from '@mx-player-max/types'
 import { ErrorCodes } from '@mx-player-max/types'
 import { CustomMediaPipeline, type CustomMediaPipelineOptions } from './custom/pipeline'
+import { createWasmSession } from './custom/wasm-session'
 import type { CustomPipelineEvent } from './custom/events'
 import { createEngineError, isEngineError, type EngineErrorException } from './native/errors'
 import { NativeMediaPipeline, type NativePipelineEvent } from './native/pipeline'
+import { isNativePlaybackBuffering } from './native/video-element-adapter'
 import { resolveVideoTarget, type ResolvedVideoTarget } from './native/target'
 import { CustomRenderLoop } from './custom/render-loop'
 import {
@@ -135,6 +131,8 @@ interface ResolvedCustomCanvasTarget {
 export interface MediaEngineDependencies {
   createCustomPipeline?(options: CustomMediaPipelineOptions): CustomMediaPipeline
   createRenderer?(options: RendererFactoryOptions): ManagedVideoRenderer
+  /** Internal acceptance injection only. The normal SDK uses actual approved manifest review. */
+  wasmReviewGate?(registration: WasmVideoDecoderRegistration): boolean
 }
 
 export function createMediaEngine(dependencies: MediaEngineDependencies = {}): MediaEngine {
@@ -148,6 +146,7 @@ export function createMediaEngine(dependencies: MediaEngineDependencies = {}): M
   let activeRenderer: ManagedVideoRenderer | null = null
   let renderLoop: CustomRenderLoop | null = null
   let aiPipeline: AiPipeline | null = null
+  let aiRuntimeState: 'idle' | 'loading' | 'calibrating' | 'ready' | 'degraded' | 'failed' = 'idle'
   /** Set while a WebGPU custom session is active; owns lazy stage construction. */
   let aiControl: {
     readonly reason: AiUnavailableReason | null
@@ -220,6 +219,10 @@ export function createMediaEngine(dependencies: MediaEngineDependencies = {}): M
     }
     return {
       tier: aiPipeline?.tier ?? 'off',
+      diagnostics: aiPipeline ? { ...aiPipeline.diagnostics, state: aiRuntimeState === 'loading' || aiRuntimeState === 'calibrating' ? aiRuntimeState : aiPipeline.diagnostics.state } : {
+        state: aiRuntimeState, targetFps: 60, measuredFps: 0, enhancedFrames: 0, interpolatedFrames: 0, inferenceP50Ms: 0, inferenceP95Ms: 0,
+        frameBudgetMs: 10, degradationReason: null, requestedInterpolation: false, requestedSuperResolution: false,
+      },
       // Both stages run a graph that is verified against the upstream forward pass
       // (docs/development/webgpu-harness.md), so availability is a capability
       // question: a WebGPU custom session plus a configured model root.
@@ -297,6 +300,7 @@ export function createMediaEngine(dependencies: MediaEngineDependencies = {}): M
     aiPipeline?.close()
     aiPipeline = null
     aiControl = null
+    aiRuntimeState = 'idle'
     activeRenderer?.close()
     activeRenderer = null
     probeReader?.close()
@@ -332,7 +336,7 @@ export function createMediaEngine(dependencies: MediaEngineDependencies = {}): M
     const features = activePipeline.pipeline.features
     const targetElement = target?.target
     const fullscreen = features.fullscreen || Boolean(targetElement && typeof targetElement.requestFullscreen === 'function')
-    const buffering = playbackSnapshot.buffering && !video.paused && !video.ended && !video.seeking
+    const buffering = playbackSnapshot.buffering && isNativePlaybackBuffering(video)
     commitPlayback({
       state: currentState,
       paused: video.paused,
@@ -442,7 +446,13 @@ export function createMediaEngine(dependencies: MediaEngineDependencies = {}): M
       case 'paused': subtitleController?.pause(); if (currentState !== 'ended') setState('paused'); commitPlayback({ buffering: false, paused: true }, 'state'); syncNativePlayback('state'); break
       case 'seeking': subtitleController?.seekStarted(); setState('seeking'); commitPlayback({ seeking: true }, 'state'); syncNativePlayback('state'); break
       case 'seeked': subtitleController?.seekCompleted(); setState(activePipeline.pipeline.video.paused ? 'ready' : 'playing'); commitPlayback({ seeking: false, buffering: false }, 'state'); syncNativePlayback('state'); break
-      case 'buffering': commitPlayback({ buffering: !activePipeline.pipeline.video.paused && !activePipeline.pipeline.video.ended, bufferedAhead: event.bufferedAhead }, 'buffer'); emit('buffering', { bufferedAhead: event.bufferedAhead }); syncNativePlayback('buffer'); break
+      case 'buffering': {
+        const buffering = isNativePlaybackBuffering(activePipeline.pipeline.video)
+        commitPlayback({ buffering, bufferedAhead: event.bufferedAhead }, 'buffer')
+        if (buffering) emit('buffering', { bufferedAhead: event.bufferedAhead })
+        syncNativePlayback('buffer')
+        break
+      }
       case 'timeupdate': emit('timeupdate', { currentTime: event.currentTime, duration: event.duration }); syncNativePlayback('time'); break
       case 'propertychange': syncNativePlayback(event.property === 'rate' ? 'rate' : 'volume'); break
       case 'presentationchange': commitPlayback({ presentationMode: event.mode }, 'presentation'); syncNativePlayback('presentation'); break
@@ -460,10 +470,10 @@ export function createMediaEngine(dependencies: MediaEngineDependencies = {}): M
         publishCustomReady()
         break
       }
-      case 'playing': customPlayingIntent = true; customBuffering = false; customSeeking = false; renderLoop?.start(); subtitleController?.play(); setState('playing'); syncCustomPlayback('state'); break
+      case 'playing': customPlayingIntent = true; customBuffering = false; customSeeking = false; aiPipeline?.resume(); renderLoop?.start(); subtitleController?.play(); setState('playing'); syncCustomPlayback('state'); break
       case 'paused': customPlayingIntent = false; customBuffering = false; renderLoop?.pause(); subtitleController?.pause(); if (currentState !== 'ended') setState('paused'); syncCustomPlayback('state'); break
       case 'seeking': customSeeking = true; customBuffering = false; renderLoop?.stop(true); aiPipeline?.reset(activePipeline.pipeline.epoch); subtitleController?.seekStarted(); setState('seeking'); syncCustomPlayback('state'); break
-      case 'seeked': customSeeking = false; customBuffering = false; if (event.resume === 'playing') { customPlayingIntent = true; renderLoop?.start() } else customPlayingIntent = false; subtitleController?.seekCompleted(); setState(event.resume); syncCustomPlayback('state'); break
+      case 'seeked': customSeeking = false; customBuffering = false; if (event.resume === 'playing') { customPlayingIntent = true; aiPipeline?.resume(); renderLoop?.start() } else customPlayingIntent = false; subtitleController?.seekCompleted(); setState(event.resume); syncCustomPlayback('state'); break
       case 'frameavailable': emit('frameavailable', { queuedFrames: event.queuedFrames, bufferedDuration: event.bufferedDuration }); syncCustomPlayback('buffer'); break
       case 'audiostatechange': emit('audiostatechange', { state: event.stats.outputState, stats: event.stats }); break
       case 'audiounderrun': emit('audiounderrun', { count: event.stats.underruns, bufferedDuration: event.stats.bufferedDuration }); break
@@ -485,6 +495,10 @@ export function createMediaEngine(dependencies: MediaEngineDependencies = {}): M
   const handleRendererEvent = (event: RendererEvent, loadEpoch: number): void => {
     if (closed || loadEpoch !== epoch || activePipeline?.kind !== 'custom-video' || !activeRenderer) return
     if (event.type === 'state') {
+      // A completed GPU output can still be waiting for its clock slot. Device
+      // recovery must discard it as well as any inference that is still pending.
+      if (event.current === 'lost' || event.current === 'rebuilding') renderLoop?.stop(true)
+      else if (event.current === 'ready' && customPlayingIntent && !customSeeking) renderLoop?.start()
       emit('rendererstatechange', { kind: event.kind, previous: event.previous, current: event.current, reason: event.reason })
     } else if (event.type === 'fallback') {
       emit('rendererchange', { previous: event.previous, current: event.current, reason: event.reason })
@@ -497,13 +511,15 @@ export function createMediaEngine(dependencies: MediaEngineDependencies = {}): M
 
   const handleAiEvent = (event: AiPipelineEvent, loadEpoch: number): void => {
     if (closed || loadEpoch !== epoch || activePipeline?.kind !== 'custom-video') return
+    if (aiPipeline) activePipeline.pipeline.setVideoLookahead(aiPipeline.lookaheadFrames)
     if (event.type === 'qualitychange' && event.previous !== undefined && event.current !== undefined) {
       emit('qualitychange', { previous: event.previous, current: event.current, reasons: [event.reason] })
     } else if (event.type === 'error') {
       emit('error', { error: { code: ErrorCodes.RENDERER_AI_PIPELINE_FAILED, message: event.reason, recoverable: true } })
-    } else if (event.type === 'fallback') {
+    } else if (event.type === 'fallback' && event.error === undefined) {
       emit('error', { error: { code: ErrorCodes.RENDERER_AI_PIPELINE_FAILED, message: `AI post-processing fell back to passthrough: ${event.reason}`, recoverable: true } })
     }
+    syncCustomPlayback('ai')
   }
 
   const handleSubtitleEvent = (event: import('@mx-player-max/subtitles').SubtitleManagerEvent, loadEpoch: number): void => {
@@ -649,8 +665,9 @@ export function createMediaEngine(dependencies: MediaEngineDependencies = {}): M
         currentMedia = media
         const capabilities = await detectCapabilities({ includeWasm: false })
         const report = await probeMediaCapabilities(media, { snapshot: capabilities })
-        const wasmSession = createWasmSession(options.wasmBaseUrl)
+        const wasmSession = createWasmSession(options.wasmBaseUrl, media.tracks, options.wasmVideoDecoders, dependencies.wasmReviewGate)
         const context = createCapabilityContext(capabilities, report, wasmSession?.declarations, WEBCODECS_CODEC_SCOPE, describeWasmFrameOutput())
+        context.wasmAudioBackend = 'webcodecs'
         emit('capabilities', { context })
         const policy = createPlatformPolicy(capabilities)
         const strategy = createStrategyEngine(policy)
@@ -771,14 +788,14 @@ export function createMediaEngine(dependencies: MediaEngineDependencies = {}): M
                 throw createEngineError(ErrorCodes.WEBCODECS_NOT_SUPPORTED, 'The selected video configuration is not supported by WebCodecs', true)
               }
               const hasAudioTrack = media.tracks.some((track) => track.kind === 'audio')
-              if (isWasmCandidate && hasAudioTrack) {
-                throw createEngineError(ErrorCodes.CUSTOM_AUDIO_BACKEND_UNAVAILABLE, 'Phase 10.2 WASM playback does not provide an audio decoder', true)
+              if (isWasmCandidate && hasAudioTrack && candidate.audioBackend !== 'webcodecs') {
+                throw createEngineError(ErrorCodes.CUSTOM_AUDIO_BACKEND_UNAVAILABLE, 'The WASM video candidate requires a verified existing audio backend', true)
               }
-              if (!isWasmCandidate && hasAudioTrack && (!capabilities.webCodecsAudio || report.webCodecs.audio.status !== 'supported' || !report.query.audio)) {
+              if (hasAudioTrack && (!capabilities.webCodecsAudio || report.webCodecs.audio.status !== 'supported' || !report.query.audio)) {
                 throw createEngineError(ErrorCodes.CUSTOM_AUDIO_BACKEND_UNAVAILABLE, 'The selected audio configuration is not supported by WebCodecs', true)
               }
-              const wasmTrack = isWasmCandidate ? selectedWasmVideoTrack(media.tracks, candidate.videoCodec, wasmSession) : null
-              if (isWasmCandidate && (!wasmSession || !wasmTrack)) {
+              const wasmDecoder = isWasmCandidate ? wasmSession?.select(candidate.videoCodec) ?? null : null
+              if (isWasmCandidate && (!wasmSession || !wasmDecoder)) {
                 throw createEngineError(ErrorCodes.CUSTOM_BACKEND_UNAVAILABLE, 'The selected WASM decoder is unavailable for this video track', true)
               }
               releaseUnusedOwnedVideo()
@@ -804,14 +821,14 @@ export function createMediaEngine(dependencies: MediaEngineDependencies = {}): M
                   isActive: () => !closed && loadEpoch === epoch && (attemptContext.isActive() || committed),
                   onEvent: (event) => dispatch(() => handleCustomEvent(event, loadEpoch)),
                 },
-                ...(wasmSession === null || wasmTrack === null ? {} : {
+                ...(wasmSession === null || wasmDecoder === null ? {} : {
                   dependencies: {
-                    decoderConfig: createLibvpxVp8VideoDecoderConfig(wasmTrack),
+                    decoderConfig: wasmDecoder.registration.configuration(wasmDecoder.track),
                     decoderConfigSupported: true,
-                    createDecoder: (callbacks) => new WorkerLibvpxVp8DecoderAdapter({
+                    createDecoder: (callbacks) => wasmDecoder.registration.create({
                       callbacks,
                       baseUrl: wasmSession.baseUrl,
-                      track: wasmTrack,
+                      track: wasmDecoder.track,
                       capabilities: candidateCapabilities,
                     }),
                   },
@@ -842,6 +859,7 @@ export function createMediaEngine(dependencies: MediaEngineDependencies = {}): M
                   : softwareGpu ? 'device-capability' : null
                 let rt4kSrModel: ReturnType<typeof parseMxai> | undefined
                 let rifeModel: ReturnType<typeof parseMxai> | undefined
+                let aiRequestTail: Promise<void> = Promise.resolve()
 
                 const loadModel = async (
                   manifest: typeof RT4KSR_X2_MANIFEST,
@@ -865,20 +883,34 @@ export function createMediaEngine(dependencies: MediaEngineDependencies = {}): M
                  * them to the pipeline that may already exist. Nothing is downloaded
                  * or allocated for a toggle that stays off.
                  */
-                const applyAiRequest = async (request: AiPostProcessRequest): Promise<void> => {
+                const applyAiRequestNow = async (request: AiPostProcessRequest): Promise<void> => {
+                  if (closed || loadEpoch !== epoch) throw loadAborted(intent)
                   if (capabilityReason !== null || !rendererDevice2 || !decodedSource) {
                     throw createEngineError(ErrorCodes.RENDERER_AI_UNSUPPORTED, 'AI post-processing is unavailable for this session', true)
                   }
                   let superResolution: WebGpuSuperResolutionStage | undefined
                   let interpolation: WebGpuInterpolationStage | undefined
+                  const sourceFps = customPipeline.videoTrack.frameRate ?? 30
+                  const interpolationFps = options.aiPostProcess?.interpolation === 'target-120' ? 120 : options.aiPostProcess?.interpolation === 'target-60' ? 60 : Math.min(60, sourceFps * 2)
+                  const resumeAfter = customPipeline.playing
+                  if (resumeAfter) customPipeline.pause()
+                  renderLoop?.pause()
+                  await renderLoop?.settlePending()
                   try {
+                    aiRuntimeState = 'loading'
+                    if (committed) syncCustomPlayback('ai')
                     if (request.superResolution === true && aiPipeline?.hasSuperResolution !== true) {
                       rt4kSrModel = await loadModel(RT4KSR_X2_MANIFEST, rt4kSrModel, 'RT4KSR')
+                      if (closed || loadEpoch !== epoch) throw loadAborted(intent)
                       superResolution = new WebGpuSuperResolutionStage({ device: rendererDevice2, model: rt4kSrModel })
                     }
                     if (request.interpolation === true && aiPipeline?.hasInterpolation !== true) {
                       rifeModel = await loadModel(RIFE_V425_MANIFEST, rifeModel, 'RIFE')
-                      interpolation = new WebGpuInterpolationStage({ device: rendererDevice2, model: rifeModel })
+                      if (closed || loadEpoch !== epoch) throw loadAborted(intent)
+                      interpolation = new WebGpuInterpolationStage({ device: rendererDevice2, model: rifeModel,
+                        ...(options.aiPostProcess?.sceneCutProtection === undefined ? {} : { sceneCutProtection: options.aiPostProcess.sceneCutProtection }),
+                        ...(options.aiPostProcess?.sceneCutDetection === undefined ? {} : { sceneCutDetection: options.aiPostProcess.sceneCutDetection }),
+                      })
                     }
                     if (aiPipeline) {
                       aiPipeline.attachStages({
@@ -894,21 +926,45 @@ export function createMediaEngine(dependencies: MediaEngineDependencies = {}): M
                         interpolationEnabled: request.interpolation === true,
                         superResolutionEnabled: request.superResolution === true,
                         initialTier: playbackSelection.aiPlan?.proposedTier ?? 'medium',
+                        targetFps: request.interpolation === true ? interpolationFps : sourceFps,
+                        sourceFps,
+                        ...(options.aiPostProcess?.frameBudgetRatio === undefined ? {} : { frameBudgetRatio: options.aiPostProcess.frameBudgetRatio }),
+                        ...(options.aiPostProcess?.allowDegradation === undefined ? {} : { allowDegradation: options.aiPostProcess.allowDegradation }),
                         ...(options.aiPostProcess?.maxTier === undefined ? {} : { maxTier: options.aiPostProcess.maxTier }),
                         onEvent: (event) => dispatch(() => handleAiEvent(event, loadEpoch)),
                       })
                     } else {
+                      aiRuntimeState = 'idle'
                       return
                     }
+                    interpolation = undefined
+                    superResolution = undefined
+                    aiPipeline.configureCadence(aiPipeline.diagnostics.requestedInterpolation ? interpolationFps : sourceFps)
+                    aiRuntimeState = 'calibrating'
+                    if (committed) syncCustomPlayback('ai')
+                    if (request.interpolation === true || request.superResolution === true) {
+                      const track = customPipeline.videoTrack
+                      await aiPipeline.calibrate(rendererDevice2, track.width ?? 1, track.height ?? 1)
+                      if (closed || loadEpoch !== epoch) throw loadAborted(intent)
+                    }
+                    aiRuntimeState = 'ready'
                   } catch (cause) {
+                    if (loadEpoch === epoch) aiRuntimeState = 'failed'
                     interpolation?.close()
                     superResolution?.close()
                     if (isEngineError(cause)) throw cause
                     throw createEngineError(ErrorCodes.RENDERER_AI_PIPELINE_FAILED, 'The AI post-processing pipeline could not be created', true, cause)
+                  } finally {
+                    if (resumeAfter && !closed && loadEpoch === epoch) await customPipeline.play()
                   }
                   // Interpolation synthesises between two decoded frames, so the queue
                   // has to hold the successor of the frame at the clock.
                   customPipeline.setVideoLookahead(aiPipeline.lookaheadFrames)
+                }
+                const applyAiRequest = (request: AiPostProcessRequest): Promise<void> => {
+                  const task = aiRequestTail.then(() => applyAiRequestNow(request))
+                  aiRequestTail = task.catch(() => {})
+                  return task
                 }
 
                 aiControl = { reason: capabilityReason, modelConfigured: options.aiModelBaseUrl !== undefined, apply: applyAiRequest }
@@ -932,6 +988,8 @@ export function createMediaEngine(dependencies: MediaEngineDependencies = {}): M
                 }
                 renderLoop = new CustomRenderLoop({
                   readVideoFrame: () => customPipeline.readVideoFrame(),
+                  keepAliveWhenEmpty: capabilityReason === null,
+                  prefetch: capabilityReason === null,
                   ...(aiControl?.reason !== null ? {} : {
                     readRenderableFrame: async (): Promise<CustomRenderableFrame | null> => {
                       const active = aiPipeline
@@ -940,24 +998,31 @@ export function createMediaEngine(dependencies: MediaEngineDependencies = {}): M
                         return decoded === null ? null : { kind: 'video', frame: decoded }
                       }
                       const clock = customPipeline.audioClock
-                      const processed = await active.frameAt(clock.mediaTime, clock.epoch)
-                      if (!processed) return null
+                      const processed = await active.submitFrameAt(active.nextRequestTime(clock.mediaTime, clock.playbackRate), clock.epoch, clock.playbackRate)
                       // Not `processed.timestamp`: interpolation keeps reading the earlier
                       // of its two inputs for every phase between them, so the chain
                       // reports how far the queue may actually be released.
                       const detached = customPipeline.consumeFramesThrough(active.consumedThrough)
+                      if (!processed) {
+                        for (const value of detached) safeCloseVideoFrame(value.frame)
+                        return null
+                      }
                       if (processed.location === 'cpu') {
                         const delivered = detached.find((value) => value.frame === processed.frame)
                         for (const value of detached) if (value !== delivered) safeCloseVideoFrame(value.frame)
-                        if (!delivered) { safeCloseVideoFrame(processed.frame); return null }
+                        if (!delivered) return { kind: 'video', frame: { frame: processed.frame.clone(), timestamp: processed.timestamp, duration: null, epoch: clock.epoch } }
                         return { kind: 'video', frame: delivered }
                       }
                       for (const value of detached) safeCloseVideoFrame(value.frame)
-                      return { kind: 'gpu', frame: { ...processed, epoch: clock.epoch } }
+                      return { kind: 'gpu', frame: { ...processed, epoch: clock.epoch }, ...(processed.completion ? { completion: processed.completion } : {}) }
                     },
                   }),
                   getClock: () => customPipeline.audioClock,
-                  onPresented: (sample) => dispatch(() => emit('videopresentation', { sample, sessionEpoch: loadEpoch })),
+                  getClockWakeupIntervalMs: () => aiPipeline?.interpolationEnabled || aiPipeline?.superResolutionEnabled ? 4 : null,
+                  onPresented: (sample, enhanced) => {
+                    aiPipeline?.notePresented(enhanced)
+                    dispatch(() => emit('videopresentation', { sample, sessionEpoch: loadEpoch }))
+                  },
                   renderer,
                   isActive: () => !closed && loadEpoch === epoch && activePipeline?.kind === 'custom-video',
                   onError: (error) => dispatch(() => handleRendererEvent({ type: 'error', kind: renderer.kind, error }, loadEpoch)),
@@ -1046,8 +1111,8 @@ export function createMediaEngine(dependencies: MediaEngineDependencies = {}): M
       if (activePipeline?.kind !== 'custom-video' || !control) {
         throw createEngineError(ErrorCodes.RENDERER_AI_UNSUPPORTED, 'AI post-processing requires an active WebGPU custom session', true)
       }
-      await control.apply(request)
-      syncCustomPlayback('ai')
+      try { await control.apply(request) }
+      finally { if (!closed && control === aiControl) syncCustomPlayback('ai') }
     },
 
     async setVideoFilter(filter: VideoFilterOptions): Promise<void> {
@@ -1368,35 +1433,6 @@ function cloneBackendCandidate(candidate: Readonly<BackendCandidate>): BackendCa
     reasons: [...candidate.reasons],
     requires: [...candidate.requires],
   }
-}
-
-interface WasmSession {
-  readonly baseUrl: string
-  readonly declarations: readonly WasmDecoderDeclaration[]
-  supportsVideo(codec: string, track: TrackInfo): boolean
-}
-
-function createWasmSession(baseUrl: string | undefined): WasmSession | null {
-  if (baseUrl === undefined) return null
-  const marker = '__mx_player_max_wasm_base__.wasm'
-  const resolvedMarker = resolveWasmAssetUrl(baseUrl, marker)
-  const normalizedBaseUrl = resolvedMarker.slice(0, -marker.length)
-  const plugins = [createLibvpxVp8Plugin()]
-  const registry = createWasmDecoderRegistry(plugins)
-  return {
-    baseUrl: normalizedBaseUrl,
-    declarations: registry.declarations(),
-    supportsVideo: (codec, track) => plugins.some((plugin) => plugin.supports(codec, track)),
-  }
-}
-
-function selectedWasmVideoTrack(
-  tracks: readonly TrackInfo[],
-  codec: string | null,
-  session?: WasmSession | null,
-): TrackInfo | null {
-  if (codec === null || !session) return null
-  return tracks.find((track) => track.kind === 'video' && session.supportsVideo(codec, track)) ?? null
 }
 
 function candidateErrorCode(cause: unknown, candidate: Readonly<BackendCandidate>): string {

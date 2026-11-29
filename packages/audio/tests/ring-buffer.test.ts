@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { ErrorCodes } from '@mx-player-max/types'
 import { PcmRingBuffer, SharedPcmRingBuffer, SHARED_AVAILABLE_FRAMES } from '../src/index'
 
@@ -33,5 +33,38 @@ describe('PCM ring buffers', () => {
     expect(ring.availableFrames).toBe(0)
     ring.close()
     expect(() => ring.write(Float32Array.of(3), 4)).toThrowError(expect.objectContaining({ code: ErrorCodes.AUDIO_OPERATION_FAILED }))
+  })
+
+  it('rejects an old-epoch producer without changing freshly reset PCM', () => {
+    const ring = new SharedPcmRingBuffer(8, 1)
+    ring.write(Float32Array.of(1), 0)
+    ring.reset(1)
+    ring.write(Float32Array.of(101, 102), 1)
+    const descriptor = ring.descriptor
+    expect(() => ring.write(Float32Array.of(3), 0)).toThrowError(expect.objectContaining({ code: ErrorCodes.AUDIO_OPERATION_FAILED }))
+    expect(ring.descriptor.header).toBe(descriptor.header)
+    expect(ring.descriptor.samples).toBe(descriptor.samples)
+    expect(ring.availableFrames).toBe(2)
+  })
+
+  it('preserves active storage and reports a stable error when reset allocation fails', () => {
+    const ring = new SharedPcmRingBuffer(8, 1)
+    ring.write(Float32Array.of(1, 2), 0)
+    const previous = ring.descriptor, NativeBuffer = SharedArrayBuffer
+    class FailingBuffer extends NativeBuffer {
+      constructor(length: number) {
+        if (length === 8 * Float32Array.BYTES_PER_ELEMENT) throw new RangeError('controlled allocation failure')
+        super(length)
+      }
+    }
+    vi.stubGlobal('SharedArrayBuffer', FailingBuffer)
+    try {
+      expect(() => ring.reset(1)).toThrowError(expect.objectContaining({ code: ErrorCodes.AUDIO_OPERATION_FAILED }))
+      expect(ring.descriptor.header).toBe(previous.header)
+      expect(ring.descriptor.samples).toBe(previous.samples)
+      expect(ring.availableFrames).toBe(2)
+      ring.write(Float32Array.of(3), 0)
+      expect(ring.availableFrames).toBe(3)
+    } finally { vi.unstubAllGlobals() }
   })
 })

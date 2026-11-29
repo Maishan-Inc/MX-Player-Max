@@ -80,6 +80,48 @@ describe('MediaEngine native load orchestration', () => {
     engine.close()
   })
 
+  it('updates native buffered ranges without treating healthy progress or stalled events as playback buffering', async () => {
+    const video = new FakeVideo()
+    const engine = createMediaEngine()
+    const buffering = vi.fn()
+    engine.on('buffering', buffering)
+    await engine.load({ target: video as unknown as HTMLElement, source: { kind: 'file', file: new Blob(['x']) as File } })
+    video.readyState = 3
+    video.currentTime = 1.25
+    video.bufferedRanges = [{ start: 0, end: 4 }]
+    await engine.play()
+    for (const event of ['progress', 'stalled']) {
+      video.dispatch(event)
+      expect(engine.playback).toMatchObject({ state: 'playing', buffering: false, bufferedAhead: 2_750_000 })
+    }
+    expect(buffering).not.toHaveBeenCalled()
+    engine.close()
+  })
+
+  it('reports native playback starvation and clears it when future data returns without a new playing event', async () => {
+    const video = new FakeVideo()
+    const engine = createMediaEngine()
+    const buffering = vi.fn()
+    engine.on('buffering', buffering)
+    await engine.load({ target: video as unknown as HTMLElement, source: { kind: 'file', file: new Blob(['x']) as File } })
+    video.readyState = 3
+    await engine.play()
+    video.readyState = 2
+    video.dispatch('waiting')
+    expect(engine.playback.buffering).toBe(true)
+    expect(buffering).toHaveBeenCalledOnce()
+    video.readyState = 3
+    video.bufferedRanges = [{ start: 0, end: 4 }]
+    video.dispatch('timeupdate')
+    expect(engine.playback.buffering).toBe(false)
+    video.seeking = true
+    video.readyState = 2
+    video.dispatch('stalled')
+    expect(engine.playback.buffering).toBe(false)
+    expect(buffering).toHaveBeenCalledOnce()
+    engine.close()
+  })
+
   it('refuses AI post-processing on the native path and reports the reason', async () => {
     const video = new FakeVideo()
     const engine = createMediaEngine()

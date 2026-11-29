@@ -172,6 +172,47 @@ function createVerifiedReport(
 }
 
 describe('strategy engine', () => {
+  it('ranks verified WebCodecs ahead of a VP9 WASM video / existing audio fallback', () => {
+    const report = createVerifiedReport({ codec: 'vp09.00.21.08' }, { codec: 'opus' })
+    const context: CapabilityContext = {
+      ...createContext(createSnapshot(), report, [{ codec: 'vp09.00.21.08', supportsVideo: true, supportsAudio: false }], ENGINE_SCOPE),
+      webCodecsCodecs: [...ENGINE_SCOPE, { kind: 'video', match: 'prefix', codec: 'vp09.' }],
+      wasmAudioBackend: 'webcodecs',
+    }
+    const ranked = createStrategyEngine().rank(createMedia(), 'frame-access', context)
+    expect(ranked.map(candidate => candidate.kind)).toEqual(['webcodecs', 'wasm'])
+    expect(ranked[1]).toMatchObject({ audioBackend: 'webcodecs', audioCodec: 'opus' })
+    expect(ranked[1]?.requires).toContain('AudioDecoder')
+    expect(context.wasmDecoders?.[0]?.supportsAudio).toBe(false)
+    expect(createStrategyEngine().rank(createMedia(), 'normal', context)[0]?.kind).toBe('html-video')
+  })
+
+  it.each(['unsupported', 'unknown'] as const)('rejects unverified mixed audio (%s) without relying on video probe failure', status => {
+    const report = createVerifiedReport({ codec: 'vp09.00.21.08' }, { codec: 'opus' })
+    report.webCodecs.audio.status = status
+    const context: CapabilityContext = {
+      ...createContext(createSnapshot(), report, [{ codec: 'vp09.00.21.08', supportsVideo: true, supportsAudio: false }], ENGINE_SCOPE),
+      wasmAudioBackend: 'webcodecs',
+    }
+    expect(createStrategyEngine().rank(createMedia(), 'frame-access', context).some(candidate => candidate.kind === 'wasm')).toBe(false)
+  })
+
+  it.each([{ codec: 'vorbis', numberOfChannels: 2 }, { codec: 'opus', numberOfChannels: 6 }])('rejects mixed audio outside the existing backend scope ($codec/$numberOfChannels)', audio => {
+    const context: CapabilityContext = {
+      ...createContext(createSnapshot(), createVerifiedReport({ codec: 'vp09.00.21.08' }, audio), [{ codec: 'vp09.00.21.08', supportsVideo: true, supportsAudio: false }], ENGINE_SCOPE),
+      wasmAudioBackend: 'webcodecs',
+    }
+    expect(createStrategyEngine().rank(createMedia(), 'frame-access', context).some(candidate => candidate.kind === 'wasm')).toBe(false)
+  })
+
+  it('keeps the WASM video fallback available to AI consumers without a video WebCodecs capability', () => {
+    const report = createVerifiedReport({ codec: 'vp09.00.21.08' }, null)
+    report.webCodecs.video.status = 'unsupported'
+    report.webCodecs.playable = 'unsupported'
+    const context = createContext(createSnapshot({ webCodecsVideo: false }), report,
+      [{ codec: 'vp09.00.21.08', supportsVideo: true, supportsAudio: false }])
+    expect(createStrategyEngine().select(createMedia(), 'ai-enhance', context).backend.kind).toBe('wasm')
+  })
   it('prefers smooth and power-efficient native playback for normal intent', () => {
     const context = createContext()
     const selection = createStrategyEngine().select(createMedia(), 'normal', context)

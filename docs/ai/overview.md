@@ -26,14 +26,14 @@ interface FrameSource {
 - 超分放大该帧
 - passthrough 返回最近的原始帧
 
-**同一接口，可变输出帧率免费**：24fps 在 60Hz 显示器下就是 60 次非均匀相位的 `frameAt()` 调用，不是固定 2x/3x 倍数。
+输出帧率按媒体主时钟规划时隙：`auto` 为源 FPS 的两倍（上限 60），`target-60/120` 为固定目标。rAF 只触发消费，不决定有效 FPS。每个时隙最多生成一次；实际呈现率由 renderer 成功提交统计，GPU 超预算时会掉时隙。24→60 需要比 30→60 更高的真实合成比例。
 
 ## 管线顺序
 
 ```text
 Decoder → VideoFrame (YUV 1920x1080)
   ↓
-[1] 色彩转换 YUV → linear RGB    (阶段6 渲染器负责)
+[1] VideoFrame → RGB GPU 纹理    (浏览器 copyExternalImageToTexture)
   ↓
 [2] 插帧   2进1出 @ phase p       (postprocess, 时域)
   ↓
@@ -58,7 +58,7 @@ Decoder → VideoFrame (YUV 1920x1080)
 
 **色彩转换在 AI 之前**：
 - 模型基于 RGB 训练。喂 YUV 平面会产生色边。
-- 这已是阶段 6 WebGPU 渲染器的职责，AI 阶段接收的是 RGB。
+- AI stage 的有界上传缓存通过 `copyExternalImageToTexture` 获得 RGB 纹理；不从渲染后的 canvas 回读像素，也不假设所有视频已线性化。当前 SDR 模型路径不宣称 HDR 保真。
 
 ## 与双路径的关系
 

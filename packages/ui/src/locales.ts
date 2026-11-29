@@ -6,6 +6,7 @@ import { DEFAULT_LABELS, type PlayerUiLabels, type PlayerUiLocale } from './cont
  */
 const ZH_CN: PlayerUiLabels = {
   aiEnhance: 'AI 增强', aiSuperResolution: '超分辨率', aiInterpolation: '插帧',
+  aiLoadingModels: '正在加载 AI 模型', aiCalibrating: '正在按视频尺寸校准 AI', aiDegraded: 'AI 已降低负载以保持播放流畅', aiFailed: 'AI 增强失败，已恢复普通播放，可重试。', aiBudgetExceeded: 'AI 已超出帧预算，仍保持开启，可能丢帧。',
   renderMode: '渲染模式', renderModeNative: '原生播放', renderModeWebGpu: 'WebGPU 自定义管线', renderModeFallback: 'WebGL2 自定义管线',
   renderModeHint: 'AI 增强只在 WebGPU 自定义管线下可用。',
   aiUnavailableRendererPath: '把渲染模式切换到 WebGPU 自定义管线后才能开启。',
@@ -29,6 +30,7 @@ const ZH_CN: PlayerUiLabels = {
 
 const ZH_TW: PlayerUiLabels = {
   aiEnhance: 'AI 增強', aiSuperResolution: '超解析度', aiInterpolation: '補幀',
+  aiLoadingModels: '正在載入 AI 模型', aiCalibrating: '正在依影片尺寸校準 AI', aiDegraded: 'AI 已降低負載以維持播放流暢', aiFailed: 'AI 補正失敗，已恢復一般播放，可重試。', aiBudgetExceeded: 'AI 已超出影格預算，仍保持開啟，可能丟影格。',
   renderMode: '算繪模式', renderModeNative: '原生播放', renderModeWebGpu: 'WebGPU 自訂管線', renderModeFallback: 'WebGL2 自訂管線',
   renderModeHint: 'AI 增強僅在 WebGPU 自訂管線下可用。',
   aiUnavailableRendererPath: '將算繪模式切換為 WebGPU 自訂管線後才能開啟。',
@@ -52,6 +54,7 @@ const ZH_TW: PlayerUiLabels = {
 
 const JA: PlayerUiLabels = {
   aiEnhance: 'AI 補正', aiSuperResolution: '超解像', aiInterpolation: 'フレーム補間',
+  aiLoadingModels: 'AI モデルを読み込み中', aiCalibrating: '動画サイズに合わせて AI を計測中', aiDegraded: '再生を維持するため AI の負荷を下げました', aiFailed: 'AI が失敗し、通常再生に戻りました。再試行できます。', aiBudgetExceeded: 'AI は予算を超えたまま有効です。フレームが落ちる場合があります。',
   renderMode: 'レンダリングモード', renderModeNative: 'ネイティブ再生', renderModeWebGpu: 'WebGPU カスタムパイプライン', renderModeFallback: 'WebGL2 カスタムパイプライン',
   renderModeHint: 'AI 補正は WebGPU カスタムパイプラインでのみ利用できます。',
   aiUnavailableRendererPath: 'WebGPU カスタムパイプラインに切り替えると有効になります。',

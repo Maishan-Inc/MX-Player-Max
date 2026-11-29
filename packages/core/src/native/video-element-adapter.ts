@@ -36,6 +36,12 @@ export interface VideoElementAdapter {
   getFeatures(): NativeMediaFeatures
 }
 
+/** Network progress/stalls do not imply playback starvation when future media data is available. */
+export function isNativePlaybackBuffering(video: Pick<VideoElementAdapter, 'readyState' | 'paused' | 'ended' | 'seeking'>): boolean {
+  const haveFutureData = 3
+  return !video.paused && !video.ended && !video.seeking && video.readyState < haveFutureData
+}
+
 export function createVideoElementAdapter(element: HTMLVideoElement): VideoElementAdapter {
   const raw = element as HTMLVideoElement & {
     requestVideoFrameCallback?: HTMLVideoElement['requestVideoFrameCallback']

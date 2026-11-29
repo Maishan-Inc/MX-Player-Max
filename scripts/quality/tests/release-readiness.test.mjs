@@ -6,7 +6,15 @@ import { PERFORMANCE_METRICS, LONG_RUN_SAMPLE } from '../performance-evidence-sc
 import { validateRealBrowserMatrix } from '../real-browser-evidence-schema.mjs'
 
 const thresholds = JSON.parse(await readFile(new URL('../../../tests/performance/thresholds.json', import.meta.url), 'utf8'))
-const pending = JSON.parse(await readFile(new URL('../../../tests/browser/evidence/real-browser-matrix.json', import.meta.url), 'utf8'))
+// Real evidence progresses independently; pending-schema tests need a deterministic fixture.
+const pending = {
+  schemaVersion: 1, evidenceLevel: 'real-browser',
+  rows: ['chrome', 'firefox', 'safari'].flatMap((browser) => ['latest', 'latest-1'].map((stableSlot) => ({
+    browser, stableSlot, browserVersion: null, os: null, gpu: null, crossOriginIsolated: null, sampleSha256: null,
+    native: 'pending', webcodecs: 'pending', wasm: 'pending', result: 'pending',
+    reason: 'Pending fixture: no physical browser environment has been measured.',
+  }))),
+}
 const sourceSha256 = 'a'.repeat(64)
 const sampleSha256 = 'b'.repeat(64)
 const stamp = { sdkVersion: '0.1.0', sourceSha256, collectedAt: '2026-10-01T00:00:00.000Z' }

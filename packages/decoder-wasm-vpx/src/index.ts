@@ -4,6 +4,8 @@ export { WASM_FRAME_OUTPUT_CONSTRUCTOR, describeWasmFrameOutput, hasWasmFrameOut
 export { libvpxVp8Manifest, libvpxVp9Manifest } from './manifest'
 export { createLibvpxVp8Plugin, createLibvpxVp9Plugin } from './plugin'
 export type { LibvpxVp8PluginOptions, LibvpxVp9PluginOptions } from './plugin'
+export { createLibvpxVp8Registration, createLibvpxVp9Registration } from './factory'
+export type { LibvpxVideoDecoderRegistrationOptions } from './factory'
 export {
   WorkerLibvpxVp8DecoderAdapter,
   createBrowserLibvpxVp8WorkerTransport,

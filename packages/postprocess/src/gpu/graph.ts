@@ -210,6 +210,13 @@ function naf(
 ): GpuGraphLayer[] {
   const norm = requireTensor(tensors, `module.${normPrefix}.weight`)
   const expand = `${resPrefix}.expand_conv`
+  if (tensors.has(`module.${resPrefix}.deploy.weight`)) {
+    return [
+      { id: `${id}-layernorm`, kind: 'layernorm', weight: norm.name, bias: requireTensor(tensors, `module.${normPrefix}.bias`).name,
+        inputChannels: norm.shape[0] ?? 1, outputChannels: norm.shape[0] ?? 1, kernel: 1, stride: 1, activation: 'none', padMode: 'zero' },
+      conv(tensors, `${resPrefix}.deploy`, `${id}-deploy`, { kernel: 3, padMode: 'zero', activation }),
+    ]
+  }
   return [
     {
       id: `${id}-layernorm`,

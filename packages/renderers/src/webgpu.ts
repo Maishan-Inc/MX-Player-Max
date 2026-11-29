@@ -1,17 +1,18 @@
 import type { GpuVideoFrame, RendererCapabilities } from '@mx-player-max/types'
 import { ErrorCodes } from '@mx-player-max/types'
 import { BaseRenderer, FILTERS, type RendererBackendOptions } from './base'
-import { rendererError } from './errors'
+import { rendererError, isRendererError } from './errors'
 import type { ValidatedFrame } from './validation'
+import { validateFrameBounds } from './validation'
 
 const SHADER = `struct VertexOutput { @builtin(position) position: vec4f, @location(0) uv: vec2f };
 @vertex fn vs(@builtin(vertex_index) i: u32) -> VertexOutput {
   var positions = array<vec2f, 4>(vec2f(-1.0,-1.0), vec2f(1.0,-1.0), vec2f(-1.0,1.0), vec2f(1.0,1.0));
-  var out: VertexOutput; out.position = vec4f(positions[i] * params.scale, 0.0, 1.0); out.uv = positions[i] * 0.5 + vec2f(0.5); return out;
+  var out: VertexOutput; out.position = vec4f(positions[i] * params.scale, 0.0, 1.0); out.uv = positions[i] * vec2f(0.5, -0.5) + vec2f(0.5); return out;
 }
 @group(0) @binding(0) var frameTexture: texture_2d<f32>;
 @group(0) @binding(1) var frameSampler: sampler;
-struct Params { crop: vec4f, filter: u32, amount: f32, rotation: u32, pad: u32, scale: vec2f, pad2: vec2f };
+struct Params { crop: vec4f, filterKind: u32, amount: f32, rotation: u32, pad: u32, scale: vec2f, pad2: vec2f };
 @group(0) @binding(2) var<uniform> params: Params;
 @fragment fn fs(input: VertexOutput) -> @location(0) vec4f {
   var sourceUv = input.uv;
@@ -20,10 +21,10 @@ struct Params { crop: vec4f, filter: u32, amount: f32, rotation: u32, pad: u32, 
   else if (params.rotation == 3u) { sourceUv = vec2f(1.0 - sourceUv.y, sourceUv.x); }
   let uv = params.crop.xy + sourceUv * params.crop.zw;
   var color = textureSample(frameTexture, frameSampler, uv);
-  if (params.filter == 1u) { let luma = dot(color.rgb, vec3f(0.2126, 0.7152, 0.0722)); color.rgb = mix(color.rgb, vec3f(luma), params.amount); }
-  else if (params.filter == 2u) { color.rgb = color.rgb * params.amount; }
-  else if (params.filter == 3u) { color.rgb = (color.rgb - vec3f(0.5)) * params.amount + vec3f(0.5); }
-  else if (params.filter == 4u) { let luma = dot(color.rgb, vec3f(0.2126, 0.7152, 0.0722)); color.rgb = mix(vec3f(luma), color.rgb, params.amount); }
+  if (params.filterKind == 1u) { let luma = dot(color.rgb, vec3f(0.2126, 0.7152, 0.0722)); color.rgb = mix(color.rgb, vec3f(luma), params.amount); }
+  else if (params.filterKind == 2u) { color.rgb = color.rgb * params.amount; }
+  else if (params.filterKind == 3u) { color.rgb = (color.rgb - vec3f(0.5)) * params.amount + vec3f(0.5); }
+  else if (params.filterKind == 4u) { let luma = dot(color.rgb, vec3f(0.2126, 0.7152, 0.0722)); color.rgb = mix(vec3f(luma), color.rgb, params.amount); }
   return clamp(color, vec4f(0.0), vec4f(1.0));
 }`
 
@@ -58,16 +59,19 @@ export class WebGPURenderer extends BaseRenderer {
   }
 
   renderTexture(frame: GpuVideoFrame): void {
-    const device = this.gpuDevice
-    const context = this.context
-    if (!device || !context || !this.resources) {
-      frame.release()
-      throw rendererError(ErrorCodes.RENDERER_DEVICE_LOST, 'The WebGPU device is unavailable', true)
-    }
     try {
+      this.ensureOpen()
+      const device = this.gpuDevice
+      if (!device || !this.context || !this.resources) throw rendererError(ErrorCodes.RENDERER_DEVICE_LOST, 'The WebGPU device is unavailable', true)
+      validateFrameBounds(frame.width, frame.height, this.transform)
+      if (!frame.texture || frame.texture.format !== 'rgba8unorm' || frame.width > frame.texture.width || frame.height > frame.texture.height) {
+        throw rendererError(ErrorCodes.RENDERER_FRAME_INVALID, 'The GPU frame must fit an rgba8unorm texture', false)
+      }
+      this.validateBackendFrame({ width: frame.width, height: frame.height, colorMode: 'unknown', hdr: false, fullRange: null })
       this.ensureTexture(frame.width, frame.height)
       const resources = this.resources
       if (!resources) throw rendererError(ErrorCodes.RENDERER_DEVICE_LOST, 'The WebGPU texture is unavailable', true)
+      this.writePresentationParams(resources, frame.width, frame.height)
       const command = device.createCommandEncoder()
       command.copyTextureToTexture(
         { texture: frame.texture },
@@ -79,6 +83,7 @@ export class WebGPURenderer extends BaseRenderer {
       this.presentedFrames += 1
       this.onEvent?.({ type: 'stats', stats: this.stats })
     } catch (cause) {
+      if (isRendererError(cause)) throw cause
       throw rendererError(ErrorCodes.RENDERER_OPERATION_FAILED, 'WebGPU texture presentation failed', true, cause)
     } finally {
       frame.release()
@@ -113,7 +118,7 @@ export class WebGPURenderer extends BaseRenderer {
     if (Number.isSafeInteger(limit) && limit > 0) this.maxDimension = Math.min(this.maxDimension, limit)
     try {
       context.configure({ device, format: this.configuredFormat, alphaMode: 'opaque', colorSpace: 'srgb' })
-      this.resources = createResources(device, this.configuredFormat, this.inputTextureFormat, 1, 1)
+      this.resources = await createResources(device, this.configuredFormat, this.inputTextureFormat, 1, 1)
     } catch (cause) {
       this.releaseGpu()
       throw rendererError(ErrorCodes.RENDERER_SHADER_FAILED, 'The WebGPU render pipeline could not be created', true, cause)
@@ -138,26 +143,30 @@ export class WebGPURenderer extends BaseRenderer {
       const resources = this.resources
       if (!resources) throw rendererError(ErrorCodes.RENDERER_DEVICE_LOST, 'The WebGPU texture is unavailable', true)
       device.queue.copyExternalImageToTexture({ source: frame }, { texture: resources.texture }, { width, height })
-      const params = new ArrayBuffer(48)
-      const viewParams = new DataView(params)
-      const crop = this.transform.crop ?? { x: 0, y: 0, width: validated.width, height: validated.height }
-      viewParams.setFloat32(0, crop.x / validated.width, true)
-      viewParams.setFloat32(4, crop.y / validated.height, true)
-      viewParams.setFloat32(8, crop.width / validated.width, true)
-      viewParams.setFloat32(12, crop.height / validated.height, true)
-      viewParams.setUint32(16, filterIndex(this.filter.kind), true)
-      viewParams.setFloat32(20, this.filter.amount, true)
-      viewParams.setUint32(24, rotationIndex(this.transform.rotation), true)
-      const scale = fitScale(crop.width, crop.height, this.width * this.dpr, this.height * this.dpr, this.transform.fit, this.transform.rotation)
-      viewParams.setFloat32(32, scale.x, true)
-      viewParams.setFloat32(36, scale.y, true)
-      device.queue.writeBuffer(resources.params, 0, params)
+      this.writePresentationParams(resources, width, height)
       const command = device.createCommandEncoder()
       this.encodePresentation(command, resources)
       device.queue.submit([command.finish()])
     } catch (cause) {
       throw rendererError(ErrorCodes.RENDERER_OPERATION_FAILED, 'WebGPU presentation failed', true, cause)
     }
+  }
+
+  private writePresentationParams(resources: GpuResources, width: number, height: number): void {
+    const params = new ArrayBuffer(48)
+    const viewParams = new DataView(params)
+    const crop = this.transform.crop ?? { x: 0, y: 0, width, height }
+    viewParams.setFloat32(0, crop.x / width, true)
+    viewParams.setFloat32(4, crop.y / height, true)
+    viewParams.setFloat32(8, crop.width / width, true)
+    viewParams.setFloat32(12, crop.height / height, true)
+    viewParams.setUint32(16, filterIndex(this.filter.kind), true)
+    viewParams.setFloat32(20, this.filter.amount, true)
+    viewParams.setUint32(24, rotationIndex(this.transform.rotation), true)
+    const scale = fitScale(crop.width, crop.height, this.width * this.dpr, this.height * this.dpr, this.transform.fit, this.transform.rotation)
+    viewParams.setFloat32(32, scale.x, true)
+    viewParams.setFloat32(36, scale.y, true)
+    this.device.queue.writeBuffer(resources.params, 0, params)
   }
 
   private encodePresentation(command: GPUCommandEncoder, resources: GpuResources): void {
@@ -230,7 +239,8 @@ export class WebGPURenderer extends BaseRenderer {
       this.adapter = adapter
       this.gpuDevice = device
       context.configure({ device, format: this.configuredFormat, alphaMode: 'opaque', colorSpace: 'srgb' })
-      this.resources = createResources(device, this.configuredFormat, this.inputTextureFormat, 1, 1)
+      this.resources = await createResources(device, this.configuredFormat, this.inputTextureFormat, 1, 1)
+      if (this.closed) { this.releaseGpu(); return }
       this.textureWidth = 1
       this.textureHeight = 1
       this.watchDeviceLost(gpu, context, device)
@@ -251,18 +261,26 @@ export class WebGPURenderer extends BaseRenderer {
   }
 }
 
-function createResources(device: GPUDevice, format: GPUTextureFormat, inputTextureFormat: GPUTextureFormat, width: number, height: number): GpuResources {
+async function createResources(device: GPUDevice, format: GPUTextureFormat, inputTextureFormat: GPUTextureFormat, width: number, height: number): Promise<GpuResources> {
   let texture: GPUTexture | null = null
   let params: GPUBuffer | null = null
+  let scoped = true
+  device.pushErrorScope('validation')
   try {
     const module = device.createShaderModule({ code: SHADER })
-    const pipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vs' }, fragment: { module, entryPoint: 'fs', targets: [{ format }] }, primitive: { topology: 'triangle-strip' } })
+    const compilation = await module.getCompilationInfo()
+    if (compilation.messages.some(message => message.type === 'error')) throw rendererError(ErrorCodes.RENDERER_SHADER_FAILED, 'The WebGPU presentation shader did not compile', true)
+    const pipeline = await device.createRenderPipelineAsync({ layout: 'auto', vertex: { module, entryPoint: 'vs' }, fragment: { module, entryPoint: 'fs', targets: [{ format }] }, primitive: { topology: 'triangle-strip' } })
     const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
     texture = device.createTexture({ size: { width: Math.max(1, width), height: Math.max(1, height) }, format: inputTextureFormat, usage: textureUsage() })
     params = device.createBuffer({ size: 48, usage: bufferUsage() })
     const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: texture.createView() }, { binding: 1, resource: sampler }, { binding: 2, resource: { buffer: params } }] })
+    scoped = false
+    const validation = await device.popErrorScope()
+    if (validation) throw rendererError(ErrorCodes.RENDERER_SHADER_FAILED, 'The WebGPU presentation resources failed validation', true)
     return { pipeline, sampler, texture, bindGroup, params }
   } catch (cause) {
+    if (scoped) await device.popErrorScope().catch(() => null)
     texture?.destroy()
     params?.destroy?.()
     throw cause

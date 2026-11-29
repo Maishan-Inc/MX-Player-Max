@@ -109,15 +109,21 @@ export async function readStreamElement(
 ): Promise<EbmlElement> {
   const knownEnd = parentEnd ?? reader.sourceLength
   if (knownEnd !== null && offset >= knownEnd) throw new DemuxError(ErrorCodes.CONTAINER_TRUNCATED, 'EBML element header is missing')
-  const idFirst = await reader.readAt(offset, 1)
-  const idLength = ebmlVintLength(idFirst[0] ?? 0)
-  const sizeFirstOffset = checkedAdd(offset, idLength)
-  if (knownEnd !== null && sizeFirstOffset >= knownEnd) throw new DemuxError(ErrorCodes.CONTAINER_TRUNCATED, 'EBML size field is missing')
-  const sizeFirst = await reader.readAt(sizeFirstOffset, 1)
-  const sizeLength = ebmlVintLength(sizeFirst[0] ?? 0)
-  const required = idLength + sizeLength
-  if (knownEnd !== null && offset + required > knownEnd) throw new DemuxError(ErrorCodes.CONTAINER_TRUNCATED, 'EBML element header is truncated')
-  const header = await reader.readAt(offset, required)
+  let header: Uint8Array
+  if (knownEnd !== null && limits.maxReadRangeBytes >= 12) {
+    // An EBML ID and size occupy at most 12 bytes. Never read beyond the parent/source.
+    header = await reader.readAt(offset, Math.min(12, knownEnd - offset))
+  } else {
+    const idFirst = await reader.readAt(offset, 1)
+    const idLength = ebmlVintLength(idFirst[0] ?? 0)
+    const sizeFirstOffset = checkedAdd(offset, idLength)
+    if (knownEnd !== null && sizeFirstOffset >= knownEnd) throw new DemuxError(ErrorCodes.CONTAINER_TRUNCATED, 'EBML size field is missing')
+    const sizeFirst = await reader.readAt(sizeFirstOffset, 1)
+    const sizeLength = ebmlVintLength(sizeFirst[0] ?? 0)
+    const required = idLength + sizeLength
+    if (knownEnd !== null && offset + required > knownEnd) throw new DemuxError(ErrorCodes.CONTAINER_TRUNCATED, 'EBML element header is truncated')
+    header = await reader.readAt(offset, required)
+  }
   const id = parseEbmlVint(header, 0, true)
   const size = parseEbmlVint(header, id.length)
   if (id.value === null) throw new DemuxError(ErrorCodes.CONTAINER_INVALID, 'EBML element ID cannot be unknown')

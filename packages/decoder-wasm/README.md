@@ -36,9 +36,9 @@ const decoder = await manager.load(codec, track, capabilities)
 不会携带旧状态进入下一候选。相同 manifest/URL/hash 的并发资产加载共享一个请求，
 不同变体不并行下载。
 
-Manager 不负责 Demux、packet 队列、媒体 epoch、Renderer 或 AudioWorklet。Phase 10.2 的
-`@mx-player-max/decoder-wasm-vpx` 在独立包中实现 MXWF I420 ABI 与 Worker adapter；Manager
-仍只负责校验资产、编译、实例化和插件生命周期。
+Manager 不负责 Demux、packet 队列、媒体 epoch、Renderer 或 AudioWorklet。公共入口现在提供
+MXWF160bytes的有界plane/stride/64位PTS读取及VideoFrame构造，供独立libvpx/dav1d插件共用；
+libvpx原ABI入口兼容重导出。各codec插件与Worker仍在独立包，Manager只管理资产、编译、实例化和插件生命周期。
 
 ## 资源和发布边界
 

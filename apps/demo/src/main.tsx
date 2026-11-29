@@ -8,7 +8,9 @@ const acceptanceMode = new URL(location.href).searchParams.get('wasmAcceptance')
 const mediaAcceptanceMode = new URL(location.href).searchParams.get('mediaAcceptance')
 const performanceAcceptanceMode = new URL(location.href).searchParams.get('performanceAcceptance')
 const renderSwitchMode = new URL(location.href).searchParams.get('renderSwitch')
-if (renderSwitchMode !== null) {
+if (new URL(location.href).searchParams.has('aiAcceptance')) {
+  void import('./ai-acceptance').then(({ runAiAcceptance }) => runAiAcceptance())
+} else if (renderSwitchMode !== null) {
   void import('./render-switch-acceptance').then(({ runRenderSwitchAcceptance }) => runRenderSwitchAcceptance())
 } else if (performanceAcceptanceMode !== null) {
   void import('./performance-acceptance').then(({ runPerformanceAcceptance }) => runPerformanceAcceptance(performanceAcceptanceMode))

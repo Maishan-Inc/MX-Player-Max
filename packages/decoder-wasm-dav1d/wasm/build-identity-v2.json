@@ -1,0 +1,151 @@
+{
+  "upstream": "dav1d 1.5.4",
+  "commit": "54706fc6bc0cdecab7e9593974a4039cc038fca7",
+  "compiler": "Emscripten 4.0.15",
+  "meson": "1.7.2",
+  "ninja": "1.11.1.3",
+  "mesonOriginalSha256": "9f0eea8f574c1aa456445be1527d610b3edf7b4a65836947264bc292e52cfd1f",
+  "mesonPatchedSha256": "2eebbb098d193abd03c625c67fe48918be4bf13f05da8013c6c98f84b44f963b",
+  "wrapperSha256": "75e0657e0c503d8385a1ed239fb1f931a03caabb4a848c8e8b3d2da122941210",
+  "variants": {
+    "single": {
+      "sha256": "74048b16ee1d7be7dbaeb1a0280054d9e9cae1e131d3c83b71186939cd71b861",
+      "sizeBytes": 426109,
+      "cFlags": [
+        "-O3",
+        "-sSUPPORT_LONGJMP=wasm",
+        "-ffile-prefix-map=F:/Kaifa/MX-Player-Max/packages/decoder-wasm-dav1d/.cache/build-1794739685971872200/source=/dav1d",
+        "-ffile-prefix-map=F:/Kaifa/MX-Player-Max/packages/decoder-wasm-dav1d/.cache/build-1794739685971872200=/build"
+      ],
+      "mesonOptions": [
+        "--default-library=static",
+        "-Denable_asm=false",
+        "-Denable_tools=false",
+        "-Denable_tests=false",
+        "-Denable_examples=false",
+        "-Denable_docs=false",
+        "-Dlogging=false",
+        "-Dbitdepths=8"
+      ],
+      "linkCommand": [
+        "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "F:\\Kaifa\\MX-Player-Max\\.release-tmp\\tools\\emsdk\\upstream\\emscripten\\emcc.py",
+        "F:\\Kaifa\\MX-Player-Max\\packages\\decoder-wasm-dav1d\\native\\mxwf_dav1d.c",
+        "F:\\Kaifa\\MX-Player-Max\\packages\\decoder-wasm-dav1d\\.cache\\build-1794739685971872200\\single\\src\\libdav1d.a",
+        "-O3",
+        "-sSUPPORT_LONGJMP=wasm",
+        "-ffile-prefix-map=F:/Kaifa/MX-Player-Max/packages/decoder-wasm-dav1d/.cache/build-1794739685971872200/source=/dav1d",
+        "-ffile-prefix-map=F:/Kaifa/MX-Player-Max/packages/decoder-wasm-dav1d/.cache/build-1794739685971872200=/build",
+        "-DMXWF_DECODER_THREADS=1",
+        "-I",
+        "F:\\Kaifa\\MX-Player-Max\\packages\\decoder-wasm-dav1d\\.cache\\build-1794739685971872200\\source\\include",
+        "-I",
+        "F:\\Kaifa\\MX-Player-Max\\packages\\decoder-wasm-dav1d\\.cache\\build-1794739685971872200\\single\\include",
+        "--no-entry",
+        "-sSTANDALONE_WASM=1",
+        "-sFILESYSTEM=0",
+        "-sALLOW_MEMORY_GROWTH=0",
+        "-sINITIAL_MEMORY=268435456",
+        "-sSTACK_SIZE=5242880",
+        "-sMALLOC=emmalloc",
+        "-sEXPORTED_FUNCTIONS=[\"_mxwf_abi_version\", \"_mxwf_alloc\", \"_mxwf_free\", \"_mxwf_decoder_create\", \"_mxwf_decoder_decode\", \"_mxwf_decoder_flush\", \"_mxwf_decoder_reset\", \"_mxwf_decoder_receive_frame\", \"_mxwf_frame_release\", \"_mxwf_decoder_destroy\", \"_mxwf_debug_live_frames\", \"_mxwf_debug_live_bytes\"]",
+        "-o",
+        "F:\\Kaifa\\MX-Player-Max\\packages\\decoder-wasm-dav1d\\wasm\\dav1d-av1-v2-single.wasm"
+      ]
+    },
+    "simd": {
+      "sha256": "878e7ce8ab194f6a2faadcc758a92e7d26b62af8fbf63672823335230d39286e",
+      "sizeBytes": 469166,
+      "cFlags": [
+        "-O3",
+        "-sSUPPORT_LONGJMP=wasm",
+        "-ffile-prefix-map=F:/Kaifa/MX-Player-Max/packages/decoder-wasm-dav1d/.cache/build-1794739685971872200/source=/dav1d",
+        "-ffile-prefix-map=F:/Kaifa/MX-Player-Max/packages/decoder-wasm-dav1d/.cache/build-1794739685971872200=/build",
+        "-msimd128"
+      ],
+      "mesonOptions": [
+        "--default-library=static",
+        "-Denable_asm=false",
+        "-Denable_tools=false",
+        "-Denable_tests=false",
+        "-Denable_examples=false",
+        "-Denable_docs=false",
+        "-Dlogging=false",
+        "-Dbitdepths=8"
+      ],
+      "linkCommand": [
+        "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "F:\\Kaifa\\MX-Player-Max\\.release-tmp\\tools\\emsdk\\upstream\\emscripten\\emcc.py",
+        "F:\\Kaifa\\MX-Player-Max\\packages\\decoder-wasm-dav1d\\native\\mxwf_dav1d.c",
+        "F:\\Kaifa\\MX-Player-Max\\packages\\decoder-wasm-dav1d\\.cache\\build-1794739685971872200\\simd\\src\\libdav1d.a",
+        "-O3",
+        "-sSUPPORT_LONGJMP=wasm",
+        "-ffile-prefix-map=F:/Kaifa/MX-Player-Max/packages/decoder-wasm-dav1d/.cache/build-1794739685971872200/source=/dav1d",
+        "-ffile-prefix-map=F:/Kaifa/MX-Player-Max/packages/decoder-wasm-dav1d/.cache/build-1794739685971872200=/build",
+        "-msimd128",
+        "-DMXWF_DECODER_THREADS=1",
+        "-I",
+        "F:\\Kaifa\\MX-Player-Max\\packages\\decoder-wasm-dav1d\\.cache\\build-1794739685971872200\\source\\include",
+        "-I",
+        "F:\\Kaifa\\MX-Player-Max\\packages\\decoder-wasm-dav1d\\.cache\\build-1794739685971872200\\simd\\include",
+        "--no-entry",
+        "-sSTANDALONE_WASM=1",
+        "-sFILESYSTEM=0",
+        "-sALLOW_MEMORY_GROWTH=0",
+        "-sINITIAL_MEMORY=268435456",
+        "-sSTACK_SIZE=5242880",
+        "-sMALLOC=emmalloc",
+        "-sEXPORTED_FUNCTIONS=[\"_mxwf_abi_version\", \"_mxwf_alloc\", \"_mxwf_free\", \"_mxwf_decoder_create\", \"_mxwf_decoder_decode\", \"_mxwf_decoder_flush\", \"_mxwf_decoder_reset\", \"_mxwf_decoder_receive_frame\", \"_mxwf_frame_release\", \"_mxwf_decoder_destroy\", \"_mxwf_debug_live_frames\", \"_mxwf_debug_live_bytes\"]",
+        "-o",
+        "F:\\Kaifa\\MX-Player-Max\\packages\\decoder-wasm-dav1d\\wasm\\dav1d-av1-v2-simd.wasm"
+      ]
+    },
+    "threaded": {
+      "sha256": "de8c791671ad5286873b5c09c034df9594a7fc2d89956acf1bf8244e1a7497ce",
+      "sizeBytes": 440094,
+      "cFlags": [
+        "-O3",
+        "-sSUPPORT_LONGJMP=wasm",
+        "-ffile-prefix-map=F:/Kaifa/MX-Player-Max/packages/decoder-wasm-dav1d/.cache/build-1794739685971872200/source=/dav1d",
+        "-ffile-prefix-map=F:/Kaifa/MX-Player-Max/packages/decoder-wasm-dav1d/.cache/build-1794739685971872200=/build",
+        "-pthread"
+      ],
+      "mesonOptions": [
+        "--default-library=static",
+        "-Denable_asm=false",
+        "-Denable_tools=false",
+        "-Denable_tests=false",
+        "-Denable_examples=false",
+        "-Denable_docs=false",
+        "-Dlogging=false",
+        "-Dbitdepths=8"
+      ],
+      "linkCommand": [
+        "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "F:\\Kaifa\\MX-Player-Max\\.release-tmp\\tools\\emsdk\\upstream\\emscripten\\emcc.py",
+        "F:\\Kaifa\\MX-Player-Max\\packages\\decoder-wasm-dav1d\\native\\mxwf_dav1d.c",
+        "F:\\Kaifa\\MX-Player-Max\\packages\\decoder-wasm-dav1d\\.cache\\build-1794739685971872200\\threaded\\src\\libdav1d.a",
+        "-O3",
+        "-sSUPPORT_LONGJMP=wasm",
+        "-ffile-prefix-map=F:/Kaifa/MX-Player-Max/packages/decoder-wasm-dav1d/.cache/build-1794739685971872200/source=/dav1d",
+        "-ffile-prefix-map=F:/Kaifa/MX-Player-Max/packages/decoder-wasm-dav1d/.cache/build-1794739685971872200=/build",
+        "-pthread",
+        "-DMXWF_DECODER_THREADS=2",
+        "-I",
+        "F:\\Kaifa\\MX-Player-Max\\packages\\decoder-wasm-dav1d\\.cache\\build-1794739685971872200\\source\\include",
+        "-I",
+        "F:\\Kaifa\\MX-Player-Max\\packages\\decoder-wasm-dav1d\\.cache\\build-1794739685971872200\\threaded\\include",
+        "--no-entry",
+        "-sSTANDALONE_WASM=1",
+        "-sFILESYSTEM=0",
+        "-sALLOW_MEMORY_GROWTH=0",
+        "-sINITIAL_MEMORY=268435456",
+        "-sSTACK_SIZE=5242880",
+        "-sMALLOC=emmalloc",
+        "-sEXPORTED_FUNCTIONS=[\"_mxwf_abi_version\", \"_mxwf_alloc\", \"_mxwf_free\", \"_mxwf_decoder_create\", \"_mxwf_decoder_decode\", \"_mxwf_decoder_flush\", \"_mxwf_decoder_reset\", \"_mxwf_decoder_receive_frame\", \"_mxwf_frame_release\", \"_mxwf_decoder_destroy\", \"_mxwf_debug_live_frames\", \"_mxwf_debug_live_bytes\"]",
+        "-o",
+        "F:\\Kaifa\\MX-Player-Max\\packages\\decoder-wasm-dav1d\\wasm\\dav1d-av1-v2-threaded.wasm"
+      ]
+    }
+  }
+}

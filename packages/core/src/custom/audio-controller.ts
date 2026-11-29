@@ -1,6 +1,7 @@
 import {
   AudioSampleClock,
   AudioWorkletOutput,
+  coalescePcmBlocks,
   MediaWallClock,
   PcmStreamProcessor,
   resolveCustomAudioOptions,
@@ -73,9 +74,13 @@ export class CustomAudioController {
   #operationSequence = 0
   #closed = false
   #decoderEndOfStream = false
+  #outputEndOfStream = false
   #requestedPlaying = false
   #outputStarted = false
+  #recoveryFrames: number | null = null
   #backpressured = false
+  /** Dequeued compressed packets may still have PCM output pending. */
+  #pendingOutputs = 0
   /**
    * Blocks the transport had no room for yet.
    *
@@ -114,7 +119,8 @@ export class CustomAudioController {
     this.#config = createAudioDecoderConfig(this.#audioTrack, options.report)
     const decoderFactory = options.dependencies?.createAudioDecoder ?? ((callbacks: AudioDecoderAdapterCallbacks) => new AudioDecoderAdapter({ callbacks }))
     this.#decoder = decoderFactory({
-      onData: (data, epoch) => this.#handleData(data, epoch),
+      onData: (data, epoch, sourceTimestamp) => this.#handleData(data, epoch, sourceTimestamp),
+      onSkippedPacket: (epoch) => { if (!this.#closed && epoch === this.#epoch) { this.#pendingOutputs = Math.max(0, this.#pendingOutputs - 1); this.#callbacks.onCapacity() } },
       onError: (error, epoch) => this.#callbacks.onError(error, epoch),
       onDequeue: (epoch) => { if (epoch === this.#epoch) { this.#callbacks.onCapacity(); this.#startIfReady() } },
     })
@@ -140,6 +146,10 @@ export class CustomAudioController {
     if (this.#clock instanceof AudioSampleClock && this.#output) {
       const rendered = this.#output.renderedFrames
       if (rendered > this.#clock.snapshot.renderedFrames) this.#clock.updateRenderedFrames(rendered)
+      // Shared counters can advance before their recovery notification arrives. Keep getters
+      // free of callbacks, and preserve underrun until the current-epoch notification confirms it.
+      if (this.#recoveryFrames !== null) this.#clock.noteUnderrun(true)
+      if (this.drained) this.#clock.finish()
     }
     return this.#clock.snapshot
   }
@@ -177,10 +187,15 @@ export class CustomAudioController {
 
   atHighWater(): boolean {
     if (!this.enabled || !this.#decoder || !this.#output) return false
-    if (this.#holdback.length > 0) return true
     const stats = this.stats!
-    if (this.#decoder.decodeQueueSize >= this.#options.maxDecodeQueueSize) return true
+    if (this.#holdback.length + Math.max(this.#pendingOutputs, this.#decoder.decodeQueueSize) >= this.#options.maxDecodeQueueSize) return true
     if (stats.bufferedDuration >= this.#options.maxBufferedDuration) return true
+    // Seek can crop the first PCM block to a few samples. A full MessagePort
+    // queue then need not contain the configured startup duration. Use the
+    // existing bounded decoder holdback to complete that duration before play;
+    // otherwise neither consumption nor another decode can ever make progress.
+    if (this.#requestedPlaying && !this.#outputStarted && stats.bufferedDuration < this.#options.startBufferDuration) return false
+    if (this.#holdback.length > 0) return true
     if (stats.pendingMessageBlocks >= this.#options.maxMessagePortPendingBlocks) return true
     return this.#backpressured && stats.bufferedDuration > this.#options.lowWaterMark
   }
@@ -191,10 +206,18 @@ export class CustomAudioController {
     return !blocked
   }
 
+  needsRefill(): boolean {
+    return this.enabled && this.#requestedPlaying && !this.#decoderEndOfStream
+      && (this.stats?.bufferedDuration ?? 0) <= Math.max(this.#options.lowWaterMark, this.#options.startBufferDuration)
+      && !this.atHighWater()
+  }
+
   decode(packet: DemuxPacket, epoch: number): void {
     if (!this.#decoder || packet.kind !== 'audio' || packet.trackId !== this.#audioTrack?.id) return
     if (epoch !== this.#epoch) return
-    this.#decoder.decode(packet, epoch)
+    this.#pendingOutputs += 1
+    try { this.#decoder.decode(packet, epoch) }
+    catch (cause) { this.#pendingOutputs = Math.max(0, this.#pendingOutputs - 1); throw cause }
   }
 
   async requestPlay(): Promise<void> {
@@ -231,6 +254,7 @@ export class CustomAudioController {
   pause(): void {
     this.#requestedPlaying = false
     this.#outputStarted = false
+    this.#recoveryFrames = null
     this.#output?.pause(this.#epoch)
     this.#clock.pause()
   }
@@ -252,8 +276,11 @@ export class CustomAudioController {
     this.#ensureOpen()
     this.#epoch = epoch
     this.#decoderEndOfStream = false
+    this.#outputEndOfStream = false
     this.#outputStarted = false
+    this.#recoveryFrames = null
     this.#seekTarget = target
+    this.#pendingOutputs = 0
     this.#clockAnchored = false
     this.#holdback.length = 0
     this.#processor?.reset()
@@ -267,7 +294,9 @@ export class CustomAudioController {
     if (!this.#decoder || this.#decoderEndOfStream) return
     await this.#withTimeout(this.#decoder.flush(epoch), ErrorCodes.WEBCODECS_AUDIO_FLUSH_FAILED, 'AudioDecoder flush timed out')
     if (epoch !== this.#epoch) throw aborted('Audio flush was superseded')
+    this.#pendingOutputs = 0
     this.#decoderEndOfStream = true
+    this.#finishOutputIfReady()
     this.#startIfReady()
     if (this.drained) this.#callbacks.onDrained()
     this.#callbacks.onState(this.stats!)
@@ -284,18 +313,20 @@ export class CustomAudioController {
     this.#clock.close()
     this.#processor?.reset()
     this.#holdback.length = 0
+    this.#pendingOutputs = 0
   }
 
-  #handleData(data: AudioData, epoch: number): void {
+  #handleData(data: AudioData, epoch: number, sourceTimestamp?: Micros): void {
     if (this.#closed || epoch !== this.#epoch || !this.#processor || !this.#output) {
       try { data.close() } catch { /* stale AudioData ownership release */ }
       this.#droppedStaleBlocks += 1
       return
     }
+    this.#pendingOutputs = Math.max(0, this.#pendingOutputs - 1)
     try {
       const inputFrames = data.numberOfFrames
       const inputSampleRate = data.sampleRate
-      const inputTimestamp = data.timestamp
+      const inputTimestamp = sourceTimestamp ?? data.timestamp
       const inputDuration = data.duration ?? Math.round(inputFrames * 1_000_000 / inputSampleRate)
       const seekTarget = this.#seekTarget
       const croppedFrames = seekTarget !== null
@@ -305,8 +336,11 @@ export class CustomAudioController {
         && inputTimestamp + inputDuration > seekTarget
         ? Math.min(inputFrames, Math.ceil((seekTarget - inputTimestamp) * inputSampleRate / 1_000_000))
         : 0
-      const block = this.#processor.process(data as unknown as AudioDataLike, epoch, this.#seekTarget)
-      if (!block) { this.#droppedPreSeekFrames += inputFrames; return }
+      const block = this.#processor.process(data as unknown as AudioDataLike, epoch, this.#seekTarget, sourceTimestamp ?? null)
+      if (!block) {
+        if (seekTarget !== null) this.#droppedPreSeekFrames += inputFrames
+        return
+      }
       this.#droppedPreSeekFrames += croppedFrames
       this.#seekTarget = null
       this.#inputSampleRate = inputSampleRate
@@ -319,11 +353,12 @@ export class CustomAudioController {
       this.#submit(block)
       this.#decodedBlocks += 1
       this.#decodedFrames += block.frames
-      this.#callbacks.onCapacity()
       this.#callbacks.onState(this.stats!)
       this.#startIfReady()
     } catch (cause) {
       this.#callbacks.onError(toAudioError(cause), epoch)
+    } finally {
+      this.#callbacks.onCapacity()
     }
   }
 
@@ -355,14 +390,31 @@ export class CustomAudioController {
     while (this.#holdback.length > 0) {
       const next = this.#holdback[0]!
       if (!this.#output.canAccept(next.frames)) return
-      this.#holdback.shift()
-      this.#output.enqueue(next)
+      const batch = this.#output.transport === 'message-port' && this.#output.pcmProgressSupported === true
+        ? coalescePcmBlocks(this.#holdback, Math.max(1, Math.floor(next.sampleRate * 0.06)))
+        : null
+      const block = batch?.block ?? next
+      // Coalescing consumes existing holdback only; no new startup wait or buffer budget.
+      this.#output.enqueue(block)
+      this.#holdback.splice(0, batch?.blockCount ?? 1)
     }
+    this.#finishOutputIfReady()
+  }
+
+  #finishOutputIfReady(): void {
+    if (!this.#decoderEndOfStream || this.#holdback.length > 0 || this.#outputEndOfStream || !this.#output) return
+    this.#outputEndOfStream = true
+    this.#output.finish(this.#epoch)
   }
 
   #handleConsumed(total: number, epoch: number): void {
     if (this.#closed || epoch !== this.#epoch) return
     if (this.#clock instanceof AudioSampleClock) this.#clock.updateRenderedFrames(total)
+    if (this.drained && this.#clock instanceof AudioSampleClock) this.#clock.finish()
+    if (this.#recoveryFrames !== null && total > this.#recoveryFrames && this.#requestedPlaying && this.#outputStarted) {
+      this.#recoveryFrames = null
+      this.#callbacks.onStarted()
+    }
     this.#drainHoldback()
     this.#callbacks.onCapacity()
     this.#callbacks.onClock(this.clock)
@@ -371,9 +423,13 @@ export class CustomAudioController {
   }
 
   #handleUnderrun(epoch: number): void {
-    if (this.#closed || epoch !== this.#epoch) return
+    if (this.#closed || epoch !== this.#epoch || !this.#requestedPlaying) return
     this.#underruns += 1
-    if (this.#clock instanceof AudioSampleClock) this.#clock.noteUnderrun(true)
+    this.#recoveryFrames = this.#output?.renderedFrames ?? 0
+    if (this.#clock instanceof AudioSampleClock) {
+      this.#clock.updateRenderedFrames(this.#recoveryFrames)
+      this.#clock.noteUnderrun(true)
+    }
     this.#backpressured = false
     this.#drainHoldback()
     this.#callbacks.onCapacity()
@@ -385,12 +441,12 @@ export class CustomAudioController {
     if (!this.#requestedPlaying || this.#outputStarted || !this.#output) return
     const buffered = this.stats?.bufferedDuration ?? 0
     if (buffered < this.#options.startBufferDuration && !this.#decoderEndOfStream) return
-    if (buffered === 0 && this.#decoderEndOfStream) { this.#callbacks.onDrained(); return }
     this.#outputStarted = true
     this.#output.play(this.#epoch)
     this.#clock.play()
     this.#callbacks.onStarted()
     this.#callbacks.onClock(this.clock)
+    if (buffered === 0 && this.#decoderEndOfStream) this.#callbacks.onDrained()
   }
 
   #withTimeout(operation: Promise<void>, code: string, message: string): Promise<void> {

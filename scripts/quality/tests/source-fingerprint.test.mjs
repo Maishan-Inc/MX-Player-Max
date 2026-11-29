@@ -12,8 +12,10 @@ test('fingerprint binds working sources, normalizes text endings and excludes re
     execFileSync('git', ['init', '--quiet'], { cwd: root, windowsHide: true })
     await mkdir(path.join(root, 'packages/test/src'), { recursive: true })
     await writeFile(path.join(root, 'packages/test/src/index.ts'), 'export const value = 1\n')
+    await writeFile(path.join(root, 'packages/test/src/module.d.mts'), 'export declare const moduleValue: 1\n')
     const initial = await sourceFingerprint(root)
     await writeFile(path.join(root, 'packages/test/src/index.ts'), 'export const value = 1\r\n')
+    await writeFile(path.join(root, 'packages/test/src/module.d.mts'), 'export declare const moduleValue: 1\r\n')
     assert.equal(await sourceFingerprint(root), initial)
     for (const directory of ['packages/test/dist', 'tests/browser/evidence', 'tests/performance/baselines']) {
       await mkdir(path.join(root, directory), { recursive: true })

@@ -1,5 +1,49 @@
 # 测试与验收方案
 
+## Windows Google Chrome 独立验收
+
+Windows 当前先验收已安装的 Google Chrome，使用 `channel: chrome` 和独立 profile。
+默认使用无界面后台模式，PowerShell 测试入口将进程优先级降为 BelowNormal，避免窗口抢焦点和播放声音。
+需要可见实机证据时先设置 `$env:MXP_CHROME_BACKGROUND='0'`；后台模式结果明确标记 `headless: true`，
+不作为可见实机交互验收。游戏并行运行时通过 `MXP_CHROME_LOAD_CONTEXT` 记录负载背景，性能数值
+仅代表该次并行负载观测；低进程优先级不能保证完全没有 CPU/GPU 资源竞争。
+`playwright.chrome.config.ts` 只选择 Chrome 的 UI、媒体、VP8 WASM、VP9 Worker 和性能用例，单 worker
+串行执行。响应式视口仍是 Windows Chrome 视口模拟，不是移动设备验收。
+
+本机全部生成数据必须保留在 `F:\Kaifa\MX-Player-Max` 内。先使用下面的 PowerShell 入口，它在
+启动 pnpm/Corepack 前就把临时目录、用户 profile、npm/Corepack 缓存、浏览器缓存和下载目录指向
+仓库的 `.release-tmp/chrome-windows/`。Node 路径检查还会拒绝越界目录和指向仓库外的 junction；
+不要以系统默认 TEMP 启动本机验收。已有 Chrome 可执行文件只作为测试程序使用。
+
+```powershell
+& scripts/quality/windows-chrome.ps1 -TaskCommand @('pnpm', 'typecheck')
+& scripts/quality/windows-chrome.ps1
+& scripts/quality/windows-chrome.ps1 -TaskCommand @('pnpm', 'quality:performance:collect', '--', '--browsers=chrome', '--backend=all')
+& scripts/quality/windows-chrome.ps1 -TaskCommand @('pnpm', 'quality:performance:collect', '--', '--browsers=chrome', '--backend=all', '--scenario=long-run-30m')
+```
+
+`test:chrome` 默认执行完整功能、VP9 和性能 smoke；`--suite=ui|functional|vp9|performance` 可单独执行。
+Chrome 可见模式截图使用独立 `chrome-stable` 基线，后台模式使用 `chrome-background` 基线，避免
+后台滚动条和合成差异误报；首次建立或更新基线后必须检查画面并重新严格比较。
+长跑需要先按媒体 manifest 在 `tests/media/generated/` 生成 1810 秒样本，四个 Native/Custom ×
+隔离/非隔离记录约需两小时。Chrome collector 用浏览器 CDP 的进程 CPU 累计计数进行独立采样，
+保留计数方法及样本数；短生命周期进程只计到最后一次观测，不把它写成精确的系统总 CPU。
+物理首音与物理音画漂移仍需独立音视频输出测量，不由 PCM 消费、提交偏差或 CPU 计数替代。
+长跑完成、已测阈值通过和完整发布验收通过是独立结论；缺失指标继续使严格门禁失败。
+
+大样本还需验证解封装输出覆盖声明时长的真实尾部，避免 Native 可播放但 Custom 将探测扫描预算误当
+总播放长度。SeekHead/Cues 越界、目标类型错误、延迟读取时损坏尾部、前后 seek 及无索引扫描预算
+由 `packages/demux/tests/container-webm-streaming.test.ts` 独立回归；不能缩小长跑样本来绕过此边界。
+
+设置 `MXP_WEBGPU_CHANNEL=chrome` 后，现有 `quality:webgpu`、`quality:webgpu:numerics`、
+`quality:webgpu:oracle`、`quality:webgpu:rife` 使用已安装 Chrome 和当前 GPU 执行数值正确性门禁，
+记录真实 adapter 信息。数值门禁不代替 AI 实时性能或长跑记录；默认 Chromium 的软件 adapter
+模式仍独立保留。
+
+`scripts/quality/webgpu-ai-calibration.mjs` 使用完整 Practical-RIFE 4.25 验证跨硬切时的校准输出与关闭保护的输出逐像素一致，检查十个模型周期、输出归还及播放计数/保护统计隔离。通过 `windows-chrome.ps1` 执行，并设置 `MXP_WEBGPU_CHANNEL=chrome`。该 64×64 GPU 合同不替代真实视频性能或六组长跑；结果使用独立文件名及源码/模型哈希。
+
+2026-11-15的c917d284已通过真实视频/电影及六组各1800秒有效AI长跑。最终 [AI验收报告](ai-usability-acceptance-2026-11-14.md)提供相同源码/模型的813单元、25质量脚本、16 Chrome AI和GPU门禁证据、36份视频报告/13份日志/8个媒体文件哈希以及测试进程退出记录。18组性能边界中12组失败原样保留；本次Windows当前Chrome通过不代替latest-two-stable、物理音画或Docker最终发布门禁。
+
 ## 仅使用本地工具
 
 禁止下载的环境直接使用已有 `node_modules` 和 Playwright 浏览器缓存，不执行 install/dlx 或浏览器安装命令。

@@ -1,5 +1,13 @@
 # WebGPU kernel harness
 
+Windows Chrome / RTX 5070: the [RT4KSR deploy report](sr-deploy-spatial-pair-v8.md) separates per-pass GPU timings (native endpoints vs. RIFE intermediates), bitwise activation checks, and actual SDK frame submission. Do not infer long-run FPS from kernel timestamps.
+
+The secure-context page includes the `@mx-player-max/types` import map before any
+gate modules load and serves `packages/types/dist` at `/types/`. This keeps bare
+public-package imports working for standalone scene/calibration/disposal gates.
+Build the package output before running these gates; original missing-import
+failures remain in their dated reports.
+
 Phase 7 shipped hand-written WGSL with no way to execute it: the Vitest suite
 re-implements the maths in JavaScript and asserts that the shader source contains
 certain substrings. This harness runs the real kernels through a real Dawn/Tint

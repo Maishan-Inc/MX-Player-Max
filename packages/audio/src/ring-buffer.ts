@@ -103,10 +103,11 @@ export interface SharedPcmRingDescriptor {
 }
 
 export class SharedPcmRingBuffer {
-  readonly #headerBuffer: SharedArrayBuffer
-  readonly #sampleBuffer: SharedArrayBuffer
-  readonly #header: Int32Array
-  readonly #samples: Float32Array
+  #epoch: number | null = null
+  #headerBuffer: SharedArrayBuffer
+  #sampleBuffer: SharedArrayBuffer
+  #header: Int32Array
+  #samples: Float32Array
   readonly #capacityFrames: number
   readonly #channels: number
 
@@ -119,10 +120,11 @@ export class SharedPcmRingBuffer {
     this.#sampleBuffer = descriptor?.samples ?? new SharedArrayBuffer(Float32Array.BYTES_PER_ELEMENT * capacityFrames * channels)
     this.#header = new Int32Array(this.#headerBuffer)
     this.#samples = new Float32Array(this.#sampleBuffer)
+    this.#epoch = descriptor ? Atomics.load(this.#header, SHARED_EPOCH) : null
   }
 
   get descriptor(): SharedPcmRingDescriptor { return { header: this.#headerBuffer, samples: this.#sampleBuffer, capacityFrames: this.#capacityFrames, channels: this.#channels } }
-  get availableFrames(): number { return Atomics.load(this.#header, SHARED_AVAILABLE_FRAMES) }
+  get availableFrames(): number { return Atomics.load(this.#header, SHARED_CLOSED) === 0 ? Atomics.load(this.#header, SHARED_AVAILABLE_FRAMES) : 0 }
   get freeFrames(): number { return this.#capacityFrames - this.availableFrames }
   get renderedFrames(): number { return Atomics.load(this.#header, SHARED_RENDERED_FRAMES) }
   get underruns(): number { return Atomics.load(this.#header, SHARED_UNDERRUNS) }
@@ -130,6 +132,7 @@ export class SharedPcmRingBuffer {
   write(input: Float32Array, epoch: number): number {
     this.#ensureOpen()
     if (!Number.isSafeInteger(epoch) || epoch < 0) throw audioError(ErrorCodes.AUDIO_OPERATION_FAILED, 'Shared PCM epoch is invalid', false)
+    if (this.#epoch !== null && this.#epoch !== epoch) throw audioError(ErrorCodes.AUDIO_OPERATION_FAILED, 'Shared PCM does not match the active epoch', false)
     if (input.length % this.#channels !== 0) throw audioError(ErrorCodes.AUDIO_OPERATION_FAILED, 'Shared PCM data is not frame aligned', false)
     const frames = input.length / this.#channels
     const available = this.availableFrames
@@ -143,22 +146,38 @@ export class SharedPcmRingBuffer {
     Atomics.store(this.#header, SHARED_EPOCH, epoch)
     Atomics.store(this.#header, SHARED_WRITE_FRAME, (writeFrame + frames) % this.#capacityFrames)
     Atomics.add(this.#header, SHARED_AVAILABLE_FRAMES, frames)
+    this.#epoch = epoch
     return frames
   }
 
+  /** Retire the old storage; consumers must receive the new descriptor before playback. */
   reset(epoch: number): void {
     this.#ensureOpen()
     if (!Number.isSafeInteger(epoch) || epoch < 0) throw audioError(ErrorCodes.AUDIO_OPERATION_FAILED, 'Shared PCM epoch is invalid', false)
-    Atomics.store(this.#header, SHARED_READ_FRAME, 0)
-    Atomics.store(this.#header, SHARED_WRITE_FRAME, 0)
-    Atomics.store(this.#header, SHARED_AVAILABLE_FRAMES, 0)
-    Atomics.store(this.#header, SHARED_RENDERED_FRAMES, 0)
-    Atomics.store(this.#header, SHARED_UNDERRUNS, 0)
-    Atomics.store(this.#header, SHARED_EPOCH, epoch)
+    // Resetting shared cursors in place races a quantum already reading the old epoch.
+    // Allocate first so an allocation failure leaves the active storage intact. The
+    // retired buffer remains valid only until its consumer releases its descriptor.
+    let headerBuffer: SharedArrayBuffer
+    let sampleBuffer: SharedArrayBuffer
+    try {
+      headerBuffer = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * SHARED_PCM_HEADER_LENGTH)
+      sampleBuffer = new SharedArrayBuffer(Float32Array.BYTES_PER_ELEMENT * this.#capacityFrames * this.#channels)
+    } catch (cause) {
+      throw audioError(ErrorCodes.AUDIO_OPERATION_FAILED, 'Shared PCM reset storage could not be allocated', false, cause)
+    }
+    const header = new Int32Array(headerBuffer)
+    Atomics.store(header, SHARED_EPOCH, epoch)
+    Atomics.store(header, SHARED_PAUSED, 1)
+    Atomics.store(this.#header, SHARED_CLOSED, 1)
+    this.#headerBuffer = headerBuffer
+    this.#sampleBuffer = sampleBuffer
+    this.#header = header
+    this.#samples = new Float32Array(sampleBuffer)
+    this.#epoch = epoch
   }
 
   setPaused(paused: boolean): void { this.#ensureOpen(); Atomics.store(this.#header, SHARED_PAUSED, paused ? 1 : 0) }
-  close(): void { Atomics.store(this.#header, SHARED_CLOSED, 1); Atomics.store(this.#header, SHARED_AVAILABLE_FRAMES, 0) }
+  close(): void { Atomics.store(this.#header, SHARED_CLOSED, 1) }
 
   #ensureOpen(): void {
     if (Atomics.load(this.#header, SHARED_CLOSED) !== 0) throw audioError(ErrorCodes.AUDIO_OPERATION_FAILED, 'Shared PCM ring buffer is closed', false)

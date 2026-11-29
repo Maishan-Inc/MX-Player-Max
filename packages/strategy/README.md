@@ -1,5 +1,7 @@
 # @mx-player-max/strategy
 
+视频 WASM 工厂声明采用已校验媒体轨道的完整 Codec 字符串。可通过 `CapabilityContext.wasmAudioBackend: 'webcodecs'` 声明现有音频后端组合意图，策略仍独立检查真实 AudioDecoder 能力与 Codec/声道范围，候选用 `audioBackend` 和 reason 明确记录；不要求或伪造 WASM 音频支持。AI 消费者也可回退到已声明的 WASM 视频。普通播放继续优先 Native，帧处理优先实际支持的 WebCodecs。
+
 媒体格式优先、能力检测驱动、平台策略可插拔的后端选择器。
 
 ```ts

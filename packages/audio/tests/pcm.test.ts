@@ -16,6 +16,52 @@ function fakeAudioData(options: { frames?: number; channels?: number; sampleRate
 }
 
 describe('AudioData PCM normalization', () => {
+  it('keeps repeated overlapping Opus blocks on their timestamp timeline over two minutes', () => {
+    const processor = new PcmStreamProcessor(48_000)
+    let frames = 0
+    // A repeated compressed stream can retain a complete 20 ms Opus tail while
+    // its successor starts 13 ms earlier. PCM must not add those tails to the clock.
+    for (let index = 0; index < 6040; index += 1) {
+      const timestamp = index * 20_000 - Math.floor(index / 151) * 13_000
+      const data = fakeAudioData({ frames: 960, channels: 1, timestamp, planes: [Array.from({ length: 960 }, () => 0.25)] })
+      const block = processor.process(data.value, 0)
+      if (block) {
+        expect(Math.abs(block.timestamp - Math.round(frames * 1_000_000 / 48_000))).toBeLessThanOrEqual(1)
+        frames += block.frames
+      }
+      expect(data.close).toHaveBeenCalledOnce()
+    }
+    const end = 6040 * 20_000 - Math.floor(6039 / 151) * 13_000
+    expect(Math.abs(frames * 1_000_000 / 48_000 - end)).toBeLessThanOrEqual(1000)
+  })
+
+  it('sample-crops overlaps, drops duplicate PCM, and pads timestamp gaps with bounded silence', () => {
+    const processor = new PcmStreamProcessor(8_000)
+    const data = (timestamp: number, value: number) => fakeAudioData({ frames: 32, channels: 1, sampleRate: 8_000, timestamp, planes: [Array.from({ length: 32 }, () => value)] })
+    expect(processor.process(data(0, 1).value, 0)?.frames).toBe(32)
+    const overlap = processor.process(data(2_000, 2).value, 0)
+    expect(overlap).toMatchObject({ timestamp: 4_000, frames: 16, duration: 2_000 })
+    expect([...overlap!.data]).toEqual(Array.from({ length: 16 }, () => 2))
+    expect(processor.process(data(2_000, 3).value, 0)).toBeNull()
+    const gap = processor.process(data(8_000, 4).value, 0)
+    expect(gap).toMatchObject({ timestamp: 6_000, frames: 48, duration: 6_000 })
+    expect([...gap!.data]).toEqual([...Array.from({ length: 16 }, () => 0), ...Array.from({ length: 32 }, () => 4)])
+    expect(() => processor.process(data(2_000_000, 5).value, 0)).toThrowError(expect.objectContaining({ code: ErrorCodes.WEBCODECS_AUDIO_DATA_INVALID }))
+    processor.reset()
+    expect(processor.process(data(2_000_000, 6).value, 1)).toMatchObject({ timestamp: 2_000_000, frames: 32 })
+  })
+
+  it('absorbs millisecond container rounding without progressively deleting samples', () => {
+    const processor = new PcmStreamProcessor(48_000)
+    let frames = 0
+    for (let index = 0; index < 200; index += 1) {
+      const timestamp = Math.round(index * 1024 / 48) * 1000
+      const data = fakeAudioData({ frames: 1024, channels: 1, timestamp, planes: [Array.from({ length: 1024 }, () => 1)] })
+      frames += processor.process(data.value, 0)?.frames ?? 0
+    }
+    expect(frames).toBe(200 * 1024)
+  })
+
   it('copies planar AudioData to interleaved Float32 and closes ownership immediately', () => {
     const data = fakeAudioData()
     const block = normalizeAudioData(data.value, 3)

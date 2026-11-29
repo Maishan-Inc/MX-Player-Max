@@ -31,6 +31,7 @@ interface Mp4ParseState {
   limits: DemuxLimits
   result: ContainerProbeResult
   samplesByTrack: Map<number, Mp4Sample[]>
+  mediaData: readonly MediaDataRange[]
   fragmented: boolean
 }
 
@@ -259,6 +260,25 @@ function codecString(type: string, privateData: Uint8Array | undefined): string 
   return type
 }
 
+/** AAC-LC ASC owns its layout; legacy mp4a channelcount may always be two. */
+function aacLcMetadata(data: Uint8Array): { sampleRate: number; channels: number } | null {
+  let offset = 0
+  const read = (count: number): number => {
+    if (offset + count > data.length * 8) throw new Error('Truncated AAC-LC configuration')
+    let value = 0
+    for (let bit = 0; bit < count; bit++, offset++) value = value * 2 + (((data[Math.floor(offset / 8)] ?? 0) >> (7 - offset % 8)) & 1)
+    return value
+  }
+  try {
+    if (read(5) !== 2) return null
+    const index = read(4)
+    const rates = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350]
+    const sampleRate = index === 15 ? read(24) : rates[index]
+    const channels = [0, 1, 2, 3, 4, 5, 6, 8][read(4)]
+    return sampleRate && channels ? { sampleRate, channels } : null
+  } catch { return null }
+}
+
 /**
  * `vpcC` is a FullBox, so its payload starts with version and flags. Only version 1 has the layout
  * below; anything else keeps the bare sample entry type rather than risk a fabricated string.
@@ -322,6 +342,10 @@ function parseSampleDescription(
     const payload = boxPayload(data, config)
     privateBytes = config.type === 'esds' ? extractAudioSpecificConfig(payload) : payload.slice()
   }
+  if (kind === 'audio' && entry.type === 'mp4a' && privateBytes) {
+    const declared = aacLcMetadata(privateBytes)
+    if (declared) { channels = declared.channels; sampleRate = declared.sampleRate }
+  }
   return {
     id: trackId,
     kind,
@@ -382,6 +406,45 @@ async function readPacket(reader: BoundedRangeReader, sample: Mp4Sample, limits:
   return result
 }
 
+async function readPacketBatch(state: Mp4ParseState, samples: readonly Mp4Sample[]): Promise<Uint8Array[]> {
+  const data: Uint8Array[] = samples.map(() => new Uint8Array())
+  const physical = samples.map((sample, index) => ({ sample, index }))
+    .filter(({ sample }) => sample.size > 0)
+    .sort((left, right) => left.sample.offset - right.sample.offset)
+  const limit = Math.min(64 * 1024, state.limits.maxReadRangeBytes)
+  let cursor = 0
+  while (cursor < physical.length) {
+    const first = physical[cursor]!
+    if (first.sample.size > limit) {
+      data[first.index] = await readPacket(state.reader, first.sample, state.limits)
+      cursor += 1
+      continue
+    }
+    const start = first.sample.offset
+    let endExclusive = start + first.sample.size
+    const mdat = state.mediaData.find(range => start >= range.start && endExclusive <= range.end)
+    if (!mdat) throw new DemuxError(ErrorCodes.CONTAINER_INVALID, 'MP4 packet does not fall within mdat')
+    let next = cursor + 1
+    while (next < physical.length) {
+      const sample = physical[next]!.sample
+      const candidateEnd = Math.max(endExclusive, sample.offset + sample.size)
+      if (candidateEnd - start > limit || candidateEnd > mdat.end) break
+      endExclusive = candidateEnd
+      next += 1
+    }
+    // I/O follows file layout; packet delivery retains the selected decode order.
+    // The transient span never crosses mdat and owns at most one 64 KiB group.
+    const span = await state.reader.readAt(start, endExclusive - start)
+    for (let index = cursor; index < next; index += 1) {
+      const entry = physical[index]!
+      const offset = entry.sample.offset - start
+      data[entry.index] = span.slice(offset, offset + entry.sample.size)
+    }
+    cursor = next
+  }
+  return data
+}
+
 async function parseMp4Container(loader: RangeLoader, limits: DemuxLimits): Promise<Mp4ParseState> {
   const reader = new BoundedRangeReader(loader, limits)
   await reader.readAt(0, 12)
@@ -423,7 +486,17 @@ async function parseMp4Container(loader: RangeLoader, limits: DemuxLimits): Prom
   if (parsedTracks.length === 0) throw new DemuxError(ErrorCodes.CONTAINER_INVALID, 'MP4 has no supported media tracks')
   const samplesByTrack = new Map<number, Mp4Sample[]>()
   for (const track of parsedTracks) samplesByTrack.set(track.info.id, buildMp4Samples(track.table, mediaData, limits))
-  const tracks = parsedTracks.map((track) => cloneTrack(track.info))
+  const tracks = parsedTracks.map((track) => {
+    const info = cloneTrack(track.info)
+    if (track.info.kind !== 'video') return info
+    // Use the validated decode timeline; zero-duration tail samples do not
+    // increase the nominal rate used by AI auto cadence.
+    let timedSamples = 0, durationTicks = 0
+    for (const entry of track.table.timeToSample) {
+      if (entry.delta > 0) { timedSamples += entry.count; durationTicks += entry.count * entry.delta }
+    }
+    return durationTicks > 0 ? { ...info, frameRate: timedSamples * track.timescale / durationTicks } : info
+  })
   const movieDuration = safeDuration(movieHeader.duration, movieHeader.timescale)
   const duration = movieDuration ?? parsedTracks.reduce<Micros | null>((maximum, track) => {
     if (track.duration === null) return maximum
@@ -445,7 +518,7 @@ async function parseMp4Container(loader: RangeLoader, limits: DemuxLimits): Prom
     size: reader.sourceLength,
     hasSeekIndex: !fragmented && hasSamples,
   }
-  return { rawLoader: loader, reader, limits, result, samplesByTrack, fragmented }
+  return { rawLoader: loader, reader, limits, result, samplesByTrack, mediaData, fragmented }
 }
 
 class Mp4Demuxer implements Demuxer {
@@ -468,12 +541,13 @@ class Mp4Demuxer implements Demuxer {
     if (state.fragmented && ![...state.samplesByTrack.values()].some((samples) => samples.length > 0)) {
       throw new DemuxError(ErrorCodes.CONTAINER_UNSUPPORTED, 'Fragmented MP4 packet demux is not implemented in Phase 2')
     }
-    const packets: DemuxPacket[] = []
+    const samples: Mp4Sample[] = []
+    const cursors = new Map(this.#cursors)
     let totalBytes = 0
-    while (packets.length < 32) {
+    while (samples.length < 32) {
       let selected: Mp4Sample | undefined
-      for (const [trackId, samples] of state.samplesByTrack) {
-        const candidate = samples[this.#cursors.get(trackId) ?? 0]
+      for (const [trackId, trackSamples] of state.samplesByTrack) {
+        const candidate = trackSamples[cursors.get(trackId) ?? 0]
         if (candidate === undefined) continue
         if (selected === undefined || candidate.dts < selected.dts || (candidate.dts === selected.dts && candidate.trackId < selected.trackId)) {
           selected = candidate
@@ -483,20 +557,19 @@ class Mp4Demuxer implements Demuxer {
       if (selected.size > state.limits.maxWorkerMessageBytes) {
         throw new DemuxError(ErrorCodes.CONTAINER_LIMIT_EXCEEDED, 'MP4 packet exceeds the Worker message budget')
       }
-      if (packets.length > 0 && totalBytes + selected.size > state.limits.maxWorkerMessageBytes) break
-      const data = await readPacket(state.reader, selected, state.limits)
-      packets.push({
-        trackId: selected.trackId,
-        kind: selected.kind,
-        timestamp: selected.pts,
-        duration: selected.duration,
-        keyframe: selected.keyframe,
-        data,
-      })
-      totalBytes += data.byteLength
-      this.#cursors.set(selected.trackId, (this.#cursors.get(selected.trackId) ?? 0) + 1)
+      if (samples.length > 0 && totalBytes + selected.size > state.limits.maxWorkerMessageBytes) break
+      samples.push(selected)
+      totalBytes += selected.size
+      cursors.set(selected.trackId, (cursors.get(selected.trackId) ?? 0) + 1)
     }
-    return packets
+    const data = await readPacketBatch(state, samples)
+    this.#assertOpen()
+    // A failed Range must not advance past packets that were never delivered.
+    for (const [trackId, cursor] of cursors) this.#cursors.set(trackId, cursor)
+    return samples.map((sample, index) => ({
+      trackId: sample.trackId, kind: sample.kind, timestamp: sample.pts,
+      duration: sample.duration, keyframe: sample.keyframe, data: data[index]!,
+    }))
   }
 
   async seek(time: Micros): Promise<void> {

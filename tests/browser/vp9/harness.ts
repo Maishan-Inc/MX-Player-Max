@@ -1,4 +1,6 @@
 import { detectCapabilities } from '@mx-player-max/capabilities'
+import './sdk-harness'
+import './pixels-harness'
 import { FileRangeLoader, probeContainer, type Demuxer } from '@mx-player-max/demux'
 import {
   WorkerLibvpxVp9DecoderAdapter,

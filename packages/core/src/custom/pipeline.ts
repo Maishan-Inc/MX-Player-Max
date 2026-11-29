@@ -83,6 +83,10 @@ interface PendingDecoderOperation {
   reject(reason: unknown): void
 }
 
+// Match the Demux Worker's hard message budget across retained compressed packets.
+const MAX_PENDING_PACKET_BYTES = 32 * 1024 * 1024
+const MAX_PENDING_PACKETS = 65_536
+
 export class CustomMediaPipeline {
   readonly #source: SourceDescriptor
   readonly #media: MediaDescriptor
@@ -110,6 +114,7 @@ export class CustomMediaPipeline {
   #resumeAfterSeek = false
   #closed = false
   #failed = false
+  #terminalError: EngineError | null = null
   #requireKeyframe = true
   #seekTarget: Micros | null = null
   #demuxEndOfStream = false
@@ -254,6 +259,7 @@ export class CustomMediaPipeline {
   }
 
   async initialize(): Promise<void> {
+    try {
     this.#ensureOpen()
     if (this.#initialized) return
     const metadata = await this.#demux.start(this.#source, this.#epoch)
@@ -270,6 +276,7 @@ export class CustomMediaPipeline {
     this.#ensureEpoch(0)
     this.#initialized = true
     this.#callbacks.onEvent({ type: 'ready' })
+    } catch (error) { throw this.#terminalError ?? error }
   }
 
   async play(): Promise<void> {
@@ -279,7 +286,9 @@ export class CustomMediaPipeline {
       this.#resumeAfterSeek = true
       return
     }
-    if (this.#playing || this.#decoderEndOfStream) return
+    // Decoder EOF can precede presentation/PCM drain; buffered tail playback
+    // must still be resumable until the pipeline has actually emitted ended.
+    if (this.#playing || this.#endedEmitted) return
     this.#playing = true
     try {
       await this.#audio.requestPlay()
@@ -471,7 +480,13 @@ export class CustomMediaPipeline {
           this.#requireKeyframe = false
         }
         await this.#waitForCapacity(packet, epoch)
-        if (!this.#isPumpActive(epoch)) return
+        if (!this.#isPumpActive(epoch)) {
+          // Pause can release capacity through an in-flight presentation. Keep
+          // the already shifted compressed packet in order for resume; dropping
+          // a delta packet corrupts all dependent frames until the next keyframe.
+          if (epoch === this.#epoch && !this.#closed && !this.#failed) this.#pendingPackets.unshift(packet)
+          return
+        }
         this.#reserve(packet)
         try {
           this.#decoder.decode(packet, epoch)
@@ -487,11 +502,7 @@ export class CustomMediaPipeline {
       }
       await this.#waitForReadCapacity(epoch)
       if (!this.#isPumpActive(epoch)) return
-      const response = await this.#demux.read(epoch)
-      this.#ensureEpoch(epoch)
-      this.#pendingPackets = response.packets.filter((value) => (value.kind === 'video' && value.trackId === this.#videoTrack.id)
-        || (value.kind === 'audio' && value.trackId === this.#audio.track?.id))
-      if (response.endOfStream) this.#demuxEndOfStream = true
+      await this.#readPackets(epoch)
       if (!this.#isPumpActive(epoch)) return
     }
   }
@@ -501,13 +512,50 @@ export class CustomMediaPipeline {
     if (duration > this.#options.maxBufferedDuration) {
       throw createEngineError(ErrorCodes.WEBCODECS_QUEUE_OVERFLOW, 'One decoded frame exceeds the configured buffered duration limit', false)
     }
+    let readAhead = false
+    let audioProgressAtRead = this.#audio.stats?.renderedFrames ?? 0
     while (!this.#canDecode(packet)) {
+      if (this.#audio.needsRefill()) {
+        const rendered = this.#audio.stats?.renderedFrames ?? 0
+        // Renew one bounded read only after real PCM consumption. A long-lived
+        // blocked video packet must not suppress every subsequent audio refill.
+        if (readAhead && rendered > audioProgressAtRead) readAhead = false
+        const audioIndex = this.#pendingPackets.findIndex((value) => value.kind === 'audio')
+        if (audioIndex >= 0) {
+          // Only reorder across tracks. The first remaining audio packet retains audio order,
+          // while the blocked video packet stays ahead of all later video packets.
+          this.#audio.decode(this.#pendingPackets.splice(audioIndex, 1)[0]!, epoch)
+          continue
+        }
+        if (!readAhead && !this.#demuxEndOfStream) {
+          readAhead = true
+          audioProgressAtRead = rendered
+          await this.#readPackets(epoch, packet)
+          if (!this.#isPumpActive(epoch)) return
+          continue
+        }
+      }
       this.#backpressured = true
       const waiter = this.#createCapacityWaiter(epoch)
       await waiter.promise
       this.#ensureEpoch(epoch)
     }
     this.#backpressured = false
+  }
+
+  async #readPackets(epoch: number, retainedPacket?: DemuxPacket): Promise<void> {
+    const response = await this.#demux.read(epoch)
+    this.#ensureEpoch(epoch)
+    const selected = response.packets.filter((value) => (value.kind === 'video' && value.trackId === this.#videoTrack.id)
+      || (value.kind === 'audio' && value.trackId === this.#audio.track?.id))
+    const count = this.#pendingPackets.length + selected.length + (retainedPacket ? 1 : 0)
+    const retainedBytes = this.#pendingPackets.reduce((sum, value) => sum + value.data.byteLength, retainedPacket?.data.byteLength ?? 0)
+    const bytes = selected.reduce((sum, value) => sum + value.data.byteLength, retainedBytes)
+    if (count > MAX_PENDING_PACKETS || !Number.isSafeInteger(bytes) || bytes > MAX_PENDING_PACKET_BYTES) {
+      throw createEngineError(ErrorCodes.WEBCODECS_WORKER_FAILED, 'Compressed packet lookahead exceeded the Worker budget', false)
+    }
+    this.#pendingPackets = this.#pendingPackets.concat(selected)
+    if (response.endOfStream) this.#demuxEndOfStream = true
   }
 
   async #waitForReadCapacity(epoch: number): Promise<void> {
@@ -521,16 +569,20 @@ export class CustomMediaPipeline {
   }
 
   #atHighWater(): boolean {
-    if (this.#decoder.decodeQueueSize >= this.#options.maxDecodeQueueSize) return true
     if (this.#audio.atHighWater()) return true
+    // Reading compressed packets to refill audio does not allocate decoded video frames.
+    if (this.#audio.needsRefill()) return false
+    if (this.#decoder.decodeQueueSize >= this.#options.maxDecodeQueueSize) return true
     if (this.#queue.length + this.#reservedFrames >= this.#options.maxDecodedFrames) return true
     if (this.#queue.bufferedDuration + this.#reservedDuration >= this.#options.maxBufferedDuration) return true
-    return this.#backpressured && this.#queue.length > this.#lowWaterMark()
+    return this.#backpressured && this.#queue.length > this.#lowWaterMark() && !this.#audio.needsRefill()
   }
 
   #canDecode(packet: DemuxPacket): boolean {
     if (this.#decoder.decodeQueueSize >= this.#options.maxDecodeQueueSize) return false
-    if (this.#backpressured && this.#queue.length > this.#lowWaterMark()) return false
+    // A multiplexed video packet can precede the PCM needed to advance the audio clock.
+    // Suspend video hysteresis for refill, while keeping every hard queue/duration limit.
+    if (this.#backpressured && this.#queue.length > this.#lowWaterMark() && !this.#audio.needsRefill()) return false
     return this.#queue.canAccept(packet.duration, this.#reservedFrames, this.#reservedDuration)
   }
 
@@ -784,6 +836,7 @@ export class CustomMediaPipeline {
   #fail(error: EngineError): void {
     if (this.#closed || this.#failed) return
     this.#failed = true
+    this.#terminalError = error
     this.#playing = false
     this.#seeking = false
     this.#resumeAfterSeek = false

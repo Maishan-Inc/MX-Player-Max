@@ -1,8 +1,8 @@
 export { AudioPipelineError, audioError } from './errors'
 export { DEFAULT_CUSTOM_AUDIO_OPTIONS, resolveCustomAudioOptions } from './options'
 export type { ResolvedCustomAudioOptions } from './options'
-export { normalizeAudioData, PcmStreamProcessor, trimPcmBefore } from './pcm'
-export type { AudioDataLike, PcmBlock } from './pcm'
+export { coalescePcmBlocks, normalizeAudioData, PcmStreamProcessor, trimPcmBefore } from './pcm'
+export type { AudioDataLike, PcmBatch, PcmBlock } from './pcm'
 export { StreamingLinearResampler } from './resampler'
 export {
   PcmRingBuffer,
@@ -39,8 +39,11 @@ export type {
   AudioWorkletInputMessage,
   AudioWorkletOutputMessage,
   WorkletConsumedMessage,
+  WorkletEndOfStreamMessage,
   WorkletPcmMessage,
   WorkletPlaybackMessage,
+  WorkletProgressMessage,
+  WorkletProgressReadyMessage,
   WorkletResetMessage,
   WorkletSharedInitMessage,
   WorkletStateMessage,

@@ -539,6 +539,10 @@ export class PlayerUiControllerImpl implements PlayerUiController {
       // `playbackchange` fires several times a second; only an AI change needs the
       // open settings panel rebuilt, and rebuilding on every tick would steal focus.
       if (reason === 'ai') this.#renderOverlayIfOpen()
+      else if (this.#overlay === 'settings') {
+        const caption = this.#root?.querySelector<HTMLElement>('[data-mxp-ai-status]')
+        if (caption) caption.textContent = this.#aiCaption()
+      }
     }))
     this.#scope.add(this.#player.on('subtitletrackchange', () => {
       if (epoch !== this.#epoch || this.#destroyed) return
@@ -1064,6 +1068,12 @@ export class PlayerUiControllerImpl implements PlayerUiController {
     const doc = content.ownerDocument
     const status = this.#snapshot.ai
     const section = this.#section(content, this.#labels.aiEnhance)
+    const busy = status?.diagnostics?.state === 'loading' || status?.diagnostics?.state === 'calibrating'
+    if (status?.diagnostics) {
+      const caption = doc.createElement('p'); caption.className = 'mxp-caption'; caption.setAttribute('role', 'status'); caption.setAttribute('data-mxp-ai-status', '')
+      caption.textContent = this.#aiCaption()
+      section.append(caption)
+    }
     const stages: readonly [string, AiStageStatus | undefined, (next: boolean) => AiPostProcessRequest][] = [
       [this.#labels.aiSuperResolution, status?.superResolution, (next) => ({ superResolution: next })],
       [this.#labels.aiInterpolation, status?.interpolation, (next) => ({ interpolation: next })],
@@ -1072,7 +1082,7 @@ export class PlayerUiControllerImpl implements PlayerUiController {
       const row = doc.createElement('label'); row.className = 'mxp-panel-toggle'
       const input = doc.createElement('input'); input.type = 'checkbox'
       input.checked = stage?.enabled === true
-      input.disabled = stage?.available !== true
+      input.disabled = stage?.available !== true || busy
       input.setAttribute('aria-label', label)
       input.addEventListener('change', () => { void this.#run(() => this.#applyAiRequest(request(input.checked))) })
       const text = doc.createElement('span'); text.textContent = label
@@ -1089,6 +1099,16 @@ export class PlayerUiControllerImpl implements PlayerUiController {
     if (reason === 'device-capability') return this.#labels.aiUnavailableDevice
     if (reason === 'not-implemented') return this.#labels.aiUnavailableNotImplemented
     return this.#labels.aiUnavailableRendererPath
+  }
+  #aiCaption(): string {
+    const diagnostics = this.#snapshot.ai.diagnostics
+    if (!diagnostics) return ''
+    return diagnostics.state === 'loading' ? this.#labels.aiLoadingModels
+      : diagnostics.state === 'calibrating' ? this.#labels.aiCalibrating
+      : diagnostics.state === 'degraded' ? this.#labels.aiDegraded
+      : diagnostics.state === 'failed' ? this.#labels.aiFailed
+      : diagnostics.degradationReason === 'frame-budget-exceeded-degradation-disabled' ? `${this.#labels.aiBudgetExceeded} · ${Math.round(diagnostics.targetFps)} FPS · ${diagnostics.measuredFps.toFixed(1)} FPS`
+      : `${Math.round(diagnostics.targetFps)} FPS · ${diagnostics.measuredFps.toFixed(1)} FPS`
   }
 
   #applyAiRequest(request: AiPostProcessRequest): Promise<void> {

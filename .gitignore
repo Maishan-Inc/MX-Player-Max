@@ -16,3 +16,8 @@ playwright-report/
 packages/browser/dist/manifest.json
 tests/media/generated/
 packages/decoder-wasm-vpx/third_party/libvpx-upstream/
+
+# Raw workstation acceptance runs; keep the curated evidence and unit counts under Git.
+/docs/development/evidence/ai-usability-2026-11-14/
+/docs/development/evidence/rife-vp9-av1-2026-11-15/
+/docs/development/evidence/windows-chrome-2026-11-14/

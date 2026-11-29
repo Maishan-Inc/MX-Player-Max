@@ -23,12 +23,50 @@ export interface PcmBlock {
   epoch: number
 }
 
-export function normalizeAudioData(data: AudioDataLike, epoch: number): PcmBlock {
+export interface PcmBatch { block: PcmBlock; blockCount: number }
+
+/** Combine only PCM already held by a producer; never wait for additional blocks. */
+export function coalescePcmBlocks(blocks: readonly PcmBlock[], maximumFrames: number): PcmBatch | null {
+  if (!positive(maximumFrames)) throw invalidData('The PCM batch frame limit is invalid')
+  const first = blocks[0]
+  if (!first) return null
+  validateBatchBlock(first)
+  let frames = first.frames
+  let blockCount = 1
+  for (let index = 1; index < blocks.length; index += 1) {
+    const next = blocks[index]!
+    const expectedTimestamp = first.timestamp + Math.round(frames * 1_000_000 / first.sampleRate)
+    if (next.epoch !== first.epoch || next.channels !== first.channels || next.sampleRate !== first.sampleRate
+      || Math.abs(next.timestamp - expectedTimestamp) > 1 || frames + next.frames > maximumFrames) break
+    validateBatchBlock(next)
+    frames += next.frames
+    blockCount += 1
+  }
+  if (blockCount === 1) return { block: first, blockCount }
+  const data = new Float32Array(frames * first.channels)
+  let offset = 0
+  for (let index = 0; index < blockCount; index += 1) {
+    const next = blocks[index]!
+    data.set(next.data, offset)
+    offset += next.data.length
+  }
+  return { block: { ...first, frames, data, duration: Math.round(frames * 1_000_000 / first.sampleRate) }, blockCount }
+}
+
+function validateBatchBlock(block: PcmBlock): void {
+  if (!positive(block.frames) || !positive(block.channels) || block.channels > 2 || !positive(block.sampleRate)
+    || !safeMicros(block.timestamp) || !safeMicros(block.duration) || !safeMicros(block.epoch)
+    || !Number.isSafeInteger(block.frames * block.channels) || block.data.length !== block.frames * block.channels
+    || Math.abs(block.duration - Math.round(block.frames * 1_000_000 / block.sampleRate)) > 1
+    || !Number.isSafeInteger(block.timestamp + block.duration)) throw invalidData('The held PCM block is invalid')
+}
+
+export function normalizeAudioData(data: AudioDataLike, epoch: number, sourceTimestamp: Micros | null = null): PcmBlock {
   try {
     const frames = data.numberOfFrames
     const channels = data.numberOfChannels
     const sampleRate = data.sampleRate
-    const timestamp = data.timestamp
+    const timestamp = sourceTimestamp ?? data.timestamp
     const duration = data.duration
     if (!positive(frames) || !positive(sampleRate) || !safeMicros(timestamp) || !Number.isSafeInteger(epoch) || epoch < 0) {
       throw invalidData('AudioData timing or dimensions are invalid')
@@ -74,14 +112,22 @@ export class PcmStreamProcessor {
   #resampler: StreamingLinearResampler | null = null
   #inputSampleRate: number | null = null
   #channels: number | null = null
+  #timelineEpoch: number | null = null
+  #timelineAnchor: Micros | null = null
+  #timelineFrames = 0
 
   constructor(outputSampleRate: number) {
     if (!positive(outputSampleRate)) throw audioError(ErrorCodes.AUDIO_RESAMPLE_FAILED, 'The output sample rate is invalid', false)
     this.#outputSampleRate = outputSampleRate
   }
 
-  process(data: AudioDataLike, epoch: number, trimBefore: Micros | null = null): PcmBlock | null {
-    let block = normalizeAudioData(data, epoch)
+  /** Align PCM to source timestamps; epoch changes start a new sample timeline. */
+  process(data: AudioDataLike, epoch: number, trimBefore: Micros | null = null, sourceTimestamp: Micros | null = null): PcmBlock | null {
+    let block = normalizeAudioData(data, epoch, sourceTimestamp)
+    if (this.#timelineEpoch !== epoch) {
+      this.reset()
+      this.#timelineEpoch = epoch
+    }
     if (trimBefore !== null) {
       const trimmed = trimPcmBefore(block, trimBefore)
       if (!trimmed) return null
@@ -92,9 +138,29 @@ export class PcmStreamProcessor {
       this.#channels = block.channels
       this.#resampler = new StreamingLinearResampler(block.sampleRate, this.#outputSampleRate, block.channels)
     }
-    const output = this.#resampler.process(block.data)
+    let output = this.#resampler.process(block.data)
+    this.#timelineAnchor ??= block.timestamp
+    const timestamp = this.#timelineAnchor + Math.round(this.#timelineFrames * 1_000_000 / this.#outputSampleRate)
+    const delta = block.timestamp - timestamp
+    // Container time bases often round each block to a millisecond. Compare to
+    // the cumulative sample timeline, tolerating that rounding without adding
+    // the error again for every block. Real overlaps must not advance the clock.
+    if (delta < -1000) {
+      const cropFrames = Math.min(output.length / block.channels, Math.round(-delta * this.#outputSampleRate / 1_000_000))
+      output = output.slice(cropFrames * block.channels)
+    } else if (delta > 1000) {
+      // Bound allocation for untrusted timestamps. A large discontinuity needs
+      // an epoch reset rather than an unbounded silent PCM allocation.
+      if (delta > 1_000_000) throw invalidData('The PCM timestamp gap exceeds one second; reset the stream epoch')
+      const gapFrames = Math.round(delta * this.#outputSampleRate / 1_000_000)
+      const padded = new Float32Array(gapFrames * block.channels + output.length)
+      padded.set(output, gapFrames * block.channels)
+      output = padded
+    }
     const frames = output.length / block.channels
-    return { ...block, data: output, frames, sampleRate: this.#outputSampleRate, duration: Math.round(frames * 1_000_000 / this.#outputSampleRate) }
+    if (frames === 0) return null
+    this.#timelineFrames += frames
+    return { ...block, timestamp, data: output, frames, sampleRate: this.#outputSampleRate, duration: Math.round(frames * 1_000_000 / this.#outputSampleRate) }
   }
 
   reset(): void {
@@ -102,6 +168,9 @@ export class PcmStreamProcessor {
     this.#resampler = null
     this.#inputSampleRate = null
     this.#channels = null
+    this.#timelineEpoch = null
+    this.#timelineAnchor = null
+    this.#timelineFrames = 0
   }
 }
 

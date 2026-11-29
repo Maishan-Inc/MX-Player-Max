@@ -15,6 +15,7 @@ export function resolveSupportedVp9Codec(codec: string, track: TrackInfo): strin
   const codecBitDepth = match === null ? undefined : Number(match[3])
   const trackProfile = track.profile === undefined ? undefined : /^(0|2)$/.test(track.profile) ? Number(track.profile) : NaN
   const trackBitDepth = track.color?.bitDepth ?? track.bitDepth
+  if (track.color?.bitDepth !== undefined && track.bitDepth !== undefined && track.color.bitDepth !== track.bitDepth) return null
   if (codecProfile !== undefined && trackProfile !== undefined && codecProfile !== trackProfile) return null
   if (codecBitDepth !== undefined && trackBitDepth !== undefined && codecBitDepth !== trackBitDepth) return null
 
@@ -22,6 +23,8 @@ export function resolveSupportedVp9Codec(codec: string, track: TrackInfo): strin
   const bitDepth = codecBitDepth ?? trackBitDepth
   if (!((profile === 0 && bitDepth === 8) || (profile === 2 && bitDepth === 10))) return null
   if (track.color?.chroma !== undefined && track.color.chroma !== '420') return null
+  const chroma = normalized.split('.')[4]
+  if (chroma !== undefined && chroma !== '00' && chroma !== '01') return null
 
   return match === null ? `vp09.0${profile}.10.${bitDepth === 8 ? '08' : '10'}` : normalized
 }

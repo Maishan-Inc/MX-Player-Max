@@ -172,6 +172,7 @@ export class FakeAudioOutput implements AudioOutputLike {
   readonly setPlaybackRate = vi.fn()
   readonly setVolume = vi.fn()
   readonly setMuted = vi.fn()
+  readonly finish = vi.fn()
   readonly close = vi.fn(() => { this.blocks.splice(0); this.state = 'closed' })
 
   constructor(

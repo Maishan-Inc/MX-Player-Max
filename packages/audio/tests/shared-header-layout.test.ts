@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   SHARED_AVAILABLE_FRAMES,
   SHARED_CLOSED,
+  SHARED_EPOCH,
   SHARED_PAUSED,
   SHARED_READ_FRAME,
   SHARED_RENDERED_FRAMES,
@@ -27,6 +28,7 @@ describe('AudioWorklet shared-header layout', () => {
     const exported: Record<string, number> = {
       SHARED_READ_FRAME,
       SHARED_AVAILABLE_FRAMES,
+      SHARED_EPOCH,
       SHARED_RENDERED_FRAMES,
       SHARED_UNDERRUNS,
       SHARED_PAUSED,

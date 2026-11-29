@@ -4,6 +4,7 @@ import {
   SHARED_EPOCH,
   SHARED_PAUSED,
   SHARED_RENDERED_FRAMES,
+  SharedPcmRingBuffer,
   type AudioWorkletInputMessage,
   type AudioWorkletOutputMessage,
 } from '../src/index'
@@ -14,6 +15,48 @@ interface ProcessorLike {
 }
 
 describe('AudioWorklet processor', () => {
+  for (const shared of [false, true]) {
+    it(`drains genuine terminal PCM once without an underrun, ignores stale EOS and clears EOF on reset (${shared})`, async () => {
+      vi.resetModules()
+      let registered: (new() => ProcessorLike) | null = null
+      class BaseProcessor { readonly port = { onmessage: null as ((event: MessageEvent<AudioWorkletInputMessage>) => void) | null, postMessage: vi.fn() } }
+      vi.stubGlobal('AudioWorkletProcessor', BaseProcessor)
+      vi.stubGlobal('registerProcessor', (_name: string, constructor: new() => ProcessorLike) => { registered = constructor })
+      try {
+        await import('../src/worklet-processor')
+        if (!registered) throw new Error('processor was not registered')
+        const processor = new registered()
+        const send = (data: AudioWorkletInputMessage): void => processor.port.onmessage?.({ data } as MessageEvent<AudioWorkletInputMessage>)
+        const ring = shared ? new SharedPcmRingBuffer(4, 1) : null
+        if (shared) {
+          ring!.write(Float32Array.of(.25,.5), 1)
+          send({ type: 'shared-init', epoch: 1, ...ring!.descriptor })
+        } else {
+          send({ type: 'reset', epoch: 1 })
+          send({ type: 'pcm', sequence: 1, epoch: 1, frames: 2, channels: 1, sampleRate: 48_000, data: Float32Array.of(.25,.5).buffer })
+        }
+        send({ type: 'end-of-stream', epoch: 1 })
+        send({ type: 'playback', paused: false, rate: 1, epoch: 1 })
+        const channel = new Float32Array(4)
+        processor.process([], [[channel]])
+        expect([...channel]).toEqual([.25,.5,0,0])
+        processor.process([], [[channel]])
+        expect(processor.port.postMessage).not.toHaveBeenCalledWith({ type: 'underrun', epoch: 1 })
+        expect(vi.mocked(processor.port.postMessage).mock.calls.filter(([message]) => message.type === 'state' && message.state === 'drained')).toHaveLength(1)
+        if (ring) {
+          ring.reset(2)
+          ring.setPaused(false)
+          send({ type: 'shared-init', epoch: 2, ...ring.descriptor })
+        }
+        send({ type: 'reset', epoch: 2 })
+        send({ type: 'end-of-stream', epoch: 1 })
+        send({ type: 'playback', paused: false, rate: 1, epoch: 2 })
+        processor.process([], [[channel]])
+        expect(processor.port.postMessage).toHaveBeenCalledWith({ type: 'underrun', epoch: 2 })
+      } finally { vi.unstubAllGlobals(); vi.resetModules() }
+    })
+  }
+
   it('renders transferable PCM, acknowledges consumption and zero-fills underrun', async () => {
     let registered: (new() => ProcessorLike) | null = null
     class BaseProcessor {
@@ -61,6 +104,14 @@ describe('AudioWorklet processor', () => {
     expect(Atomics.load(header, SHARED_RENDERED_FRAMES)).toBe(2)
     expect(Atomics.load(header, SHARED_AVAILABLE_FRAMES)).toBe(0)
     expect(shared.port.postMessage).toHaveBeenCalledWith({ type: 'underrun', epoch: 3 })
+    vi.mocked(shared.port.postMessage).mockClear()
+    samples.set([0.75, 1], 2)
+    Atomics.store(header, SHARED_AVAILABLE_FRAMES, 2)
+    shared.process([], [[new Float32Array(1)]])
+    expect(Atomics.load(header, SHARED_RENDERED_FRAMES)).toBe(3)
+    expect(shared.port.postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'state', epoch: 3, state: 'running' })
+    shared.process([], [[new Float32Array(1)]])
+    expect(vi.mocked(shared.port.postMessage).mock.calls.filter(([message]) => message.type === 'state' && message.state === 'running')).toHaveLength(1)
     vi.unstubAllGlobals()
   })
 })

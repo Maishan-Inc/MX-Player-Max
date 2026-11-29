@@ -74,7 +74,7 @@ function verifyManifest(directory, manifest) {
   requireEqual(label, 'types', manifest.types, './dist/index.d.ts')
   requireEqual(label, 'publishConfig.access', manifest.publishConfig?.access, 'public')
 
-  const expectedFiles = label === vpxPackage ? vpxPackageFiles : ['dist', 'README.md', 'LICENSE']
+  const expectedFiles = label === vpxPackage ? vpxPackageFiles : label === '@mx-player-max/decoder-wasm-dav1d' ? ['dist', 'README.md', 'LICENSE', 'third_party/dav1d/COPYING'] : ['dist', 'README.md', 'LICENSE']
   if (!Array.isArray(manifest.files) || JSON.stringify(manifest.files) !== JSON.stringify(expectedFiles)) {
     errors.push(`${label}: files must equal ${JSON.stringify(expectedFiles)}`)
   }

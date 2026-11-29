@@ -27,6 +27,10 @@ const QUALITY_ASSETS = new Map([
   ['basic-style.ass', { path: fileURLToPath(new URL('basic-style.ass', QUALITY_FIXTURE_DIRECTORY)), type: 'text/plain; charset=utf-8' }],
 ])
 const LONG_RUN_SAMPLE_PATH = fileURLToPath(new URL('../../tests/media/generated/long-run-vp8-opus-30m.webm', import.meta.url))
+const AI_MEDIA = new Map(['motion-640x360-30.webm', 'motion-640x360-24.webm', 'motion-1280x720-30.webm', 'motion-1280x720-24.webm', 'motion-1920x1080-30.webm', 'motion-641x359-24.webm', 'motion-1280x720-30-long.webm', 'motion-640x360-30-long.webm'].map(name => [name, fileURLToPath(new URL(`../../tests/media/generated/ai/${name}`, import.meta.url))]))
+AI_MEDIA.set('motion-1280x720-30-rate125-long.webm', fileURLToPath(new URL('../../tests/media/generated/ai/motion-1280x720-30-rate125-long.webm', import.meta.url)))
+AI_MEDIA.set('bbb-trailer.mp4', fileURLToPath(new URL('../../tests/media/generated/ai/bbb-trailer.mp4', import.meta.url)))
+AI_MEDIA.set('sintel-trailer.mp4', fileURLToPath(new URL('../../tests/media/generated/ai/sintel-trailer.mp4', import.meta.url)))
 if (existsSync(LONG_RUN_SAMPLE_PATH)) QUALITY_ASSETS.set('long-run-vp8-opus-30m.webm', { path: LONG_RUN_SAMPLE_PATH, type: 'video/webm' })
 const WASM_SAMPLE_PATH = fileURLToPath(new URL('../../packages/decoder-wasm-vpx/tests/fixtures/webm-vp8-p0-8bit-642x358.webm', import.meta.url))
 const WASM_ASSET_DIRECTORY = new URL('../../packages/decoder-wasm-vpx/wasm/', import.meta.url)
@@ -59,6 +63,11 @@ function serveModelAssets(): Plugin {
     server.middlewares.use((request, response, next) => {
       if (request.method !== 'GET' || request.url === undefined) { next(); return }
       const url = new URL(request.url, 'http://localhost')
+      if (url.pathname.startsWith('/ai-media/')) {
+        const media = AI_MEDIA.get(url.pathname.slice('/ai-media/'.length))
+        if (!media || !existsSync(media)) { response.writeHead(404); response.end(); return }
+        serveFile(request.headers.range, response, media, media.endsWith('.mp4') ? 'video/mp4' : 'video/webm'); return
+      }
       if (!url.pathname.startsWith('/models/')) { next(); return }
       const assetPath = MODEL_ASSETS.get(url.pathname.slice('/models/'.length))
       if (assetPath === undefined) { response.writeHead(404); response.end(); return }
@@ -145,6 +154,10 @@ function serveAcceptanceAssets(): Plugin {
         response.setHeader('Cross-Origin-Embedder-Policy', 'require-corp')
       }
       if (url.searchParams.has('performanceAcceptance') && url.searchParams.get('isolated') === 'true') {
+        response.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
+        response.setHeader('Cross-Origin-Embedder-Policy', 'require-corp')
+      }
+      if (url.searchParams.has('aiAcceptance') && url.searchParams.get('isolated') === 'true') {
         response.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
         response.setHeader('Cross-Origin-Embedder-Policy', 'require-corp')
       }

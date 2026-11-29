@@ -59,6 +59,7 @@ describe('Mp4ContainerAdapter', () => {
       codec: 'avc1.64001F',
       width: 320,
       height: 180,
+      frameRate: 1,
       language: 'eng',
     })
     expect(selection.metadata.tracks[0]?.codecPrivate).toBeInstanceOf(ArrayBuffer)
@@ -80,6 +81,41 @@ describe('Mp4ContainerAdapter', () => {
     expect(loader.ranges.some((range) => range.start === 32 && range.endExclusive === 36)).toBe(false)
     const packets = await selection.demuxer.next()
     expect([...packets[0]?.data ?? []]).toEqual([0xaa, 0xab])
+  })
+
+  it('preserves a zero-duration trailing sample and reaches end of stream', async () => {
+    const selection = await probeContainer(loaderFor(createMp4Fixture({
+      timingEntries: [{ count: 1, delta: 1_000 }, { count: 1, delta: 0 }],
+    })))
+    const packets = await selection.demuxer.next()
+    expect(packets.map(packet => ({ timestamp: packet.timestamp, duration: packet.duration, data: [...packet.data] }))).toEqual([
+      { timestamp: 0, duration: 1_000_000, data: [0xaa, 0xab] },
+      { timestamp: 1_500_000, duration: 0, data: [0xba, 0xbb] },
+    ])
+    expect(selection.metadata.tracks[0]?.frameRate).toBe(1)
+    await expect(selection.demuxer.next()).resolves.toEqual([])
+    selection.demuxer.close()
+  })
+
+  it('bounds zero-delta entries by the sample count and rejects empty runs', async () => {
+    for (const count of [0, 3]) {
+      await expectCode(probeContainer(loaderFor(createMp4Fixture({
+        timingEntries: [{ count, delta: 0 }],
+      }))), ErrorCodes.CONTAINER_INVALID)
+    }
+  })
+
+  it('reads AAC-LC channel layout and frequency from ASC rather than legacy sample entry hints', async () => {
+    for (const [config, channels, sampleRate] of [
+      [Uint8Array.of(0x11, 0xb0), 6, 48_000],
+      [Uint8Array.of(0x12, 0x08), 1, 44_100],
+    ] as const) {
+      const selection = await probeContainer(loaderFor(createMp4Fixture({
+        audioSampleEntry: { channels: 2, sampleRate: 48_000, config },
+      })))
+      expect(selection.metadata.tracks[0]).toMatchObject({ kind: 'audio', codec: 'mp4a.40.2', channels, sampleRate })
+      selection.demuxer.close()
+    }
   })
 
   it('supports co64, 64-bit boxes, and a final size=0 mdat', async () => {

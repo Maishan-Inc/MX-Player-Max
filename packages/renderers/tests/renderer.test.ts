@@ -250,7 +250,8 @@ function fakeGpuDevice(lost: Promise<GPUDeviceLostInfo> = new Promise<GPUDeviceL
   const queue = { copyExternalImageToTexture: vi.fn(), submit: vi.fn(), writeBuffer: vi.fn() }
   const device = {
     limits: { maxTextureDimension2D: 4096 }, lost, queue,
-    createShaderModule: vi.fn(() => ({})), createRenderPipeline: vi.fn(() => ({ getBindGroupLayout: vi.fn(() => ({})) })),
+    pushErrorScope: vi.fn(), popErrorScope: vi.fn(async () => null),
+    createShaderModule: vi.fn(() => ({ getCompilationInfo: vi.fn(async () => ({ messages: [] })) })), createRenderPipelineAsync: vi.fn(async () => ({ getBindGroupLayout: vi.fn(() => ({})) })),
     createSampler: vi.fn(() => ({})), createTexture: vi.fn(() => texture), createBuffer: vi.fn(() => ({ destroy: vi.fn() })), createBindGroup: vi.fn(() => ({})),
     createCommandEncoder: vi.fn(() => ({ beginRenderPass: vi.fn(() => ({ setPipeline: vi.fn(), setBindGroup: vi.fn(), draw: vi.fn(), end: vi.fn() })), finish: vi.fn(() => ({})) })),
   }

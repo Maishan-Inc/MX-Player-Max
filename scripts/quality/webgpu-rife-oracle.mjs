@@ -31,6 +31,8 @@ if (mutation !== null && !MUTATIONS.has(mutation)) {
 }
 /** `--activation=rgba16float` measures the half-precision variant instead of the shipped default. */
 const activationFormat = flag('activation')
+const transposedConvolution = flag('transposed')
+if (transposedConvolution !== null && !['reference', 'contiguous'].includes(transposedConvolution)) throw new Error('Invalid --transposed mode')
 if (activationFormat !== null && !['rgba16float', 'rgba32float'].includes(activationFormat)) {
   console.error(`- ENVIRONMENT: unknown --activation=${activationFormat}; expected rgba16float or rgba32float`)
   process.exit(1)
@@ -46,8 +48,8 @@ try {
 
 /** What the gate still cannot prove here, with what each one needs. */
 const UNCOVERED = {
-  'f16 kernels': 'the fallback adapter has no shader-f16, so half-precision weight variants need real hardware',
-  performance: 'SwiftShader is a CPU rasteriser; this gate is correctness only and records no timings',
+  'f16 kernels': 'half-precision weight variants require a separate numerical gate',
+  performance: 'this numerical gate records no playback or inference budget timings',
   'non-multiple-of-64 frames': 'the fixture is 64x64, so the pad/crop wrapper is covered by unit tests rather than by this oracle',
 }
 
@@ -113,7 +115,7 @@ const routes = {
   '/weights/': resolve(root, 'packages/postprocess/assets/weights'),
 }
 
-const report = await withWebGpuPage(async (page) => page.evaluate(async ({ stages, graphStages, timestep, mutate, activation }) => {
+const report = await withWebGpuPage(async (page) => page.evaluate(async ({ stages, graphStages, timestep, mutate, activation, transposedMode }) => {
   if (!navigator.gpu) return { fatal: `navigator.gpu is undefined (isSecureContext=${window.isSecureContext})` }
   if (typeof Float16Array === 'undefined') return { fatal: 'Float16Array is unavailable in this browser build' }
   const adapter = await navigator.gpu.requestAdapter()
@@ -283,7 +285,7 @@ const report = await withWebGpuPage(async (page) => page.evaluate(async ({ stage
       ? { ...built, nodes: built.nodes.map((node) => (node.kind === 'conv' && node.leakySlope !== undefined ? { ...node, leakySlope: 0.05 } : node)) }
       : built
     const store = uploadTensorStore(device, model, new Set(built.tensorNames), built.derivedTensors)
-    const executor = RifeGraphExecutor.create({ device, model, tensorStore: store, graph, ...(activation ? { activationFormat: activation } : {}) })
+    const executor = RifeGraphExecutor.create({ device, model, tensorStore: store, graph, ...(activation ? { activationFormat: activation } : {}), ...(transposedMode ? { transposedConvolution: transposedMode } : {}) })
     const frameTexture = (target) => {
       const texture = device.createTexture({
         size: { width: target.width, height: target.height },
@@ -347,6 +349,7 @@ const report = await withWebGpuPage(async (page) => page.evaluate(async ({ stage
 
   return results
 }, {
+  transposedMode: transposedConvolution,
   stages: Object.fromEntries(
     [...GRAPH_STAGES, 'img0', 'img1', 'resize.down4', 'resize.up2', 'mask.sigmoid', 'output'].map((name) => [name, stage(name)]),
   ),

@@ -93,12 +93,7 @@ export function validateFrame(frame: VideoFrame, transform: ResolvedTransform): 
   const width = dimension(frame.displayWidth, frame.codedWidth)
   const height = dimension(frame.displayHeight, frame.codedHeight)
   if (width === null || height === null) throw rendererError(ErrorCodes.RENDERER_FRAME_INVALID, 'The VideoFrame dimensions are invalid', false)
-  const crop = transform.crop
-  const cropRight = crop === null ? 0 : crop.x + crop.width
-  const cropBottom = crop === null ? 0 : crop.y + crop.height
-  if (crop && (!Number.isSafeInteger(cropRight) || !Number.isSafeInteger(cropBottom) || cropRight > width || cropBottom > height)) {
-    throw rendererError(ErrorCodes.RENDERER_RESIZE_INVALID, 'The renderer crop exceeds VideoFrame bounds', false)
-  }
+  validateFrameBounds(width, height, transform)
   const color = (frame as unknown as { colorSpace?: unknown }).colorSpace
   const cs = typeof color === 'object' && color !== null ? color as { primaries?: unknown; transfer?: unknown; fullRange?: unknown } : null
   const transfer = typeof cs?.transfer === 'string' ? cs.transfer.toLowerCase() : cs?.transfer
@@ -111,6 +106,19 @@ export function validateFrame(frame: VideoFrame, transform: ResolvedTransform): 
     : (primaries === 'bt709' || transfer === 'bt709' ? 'sdr-bt709' : transfer === 'srgb' || transfer === 'iec61966-2-1' ? 'sdr-srgb' : 'unknown')
   const fullRange = typeof cs?.fullRange === 'boolean' ? cs.fullRange : null
   return { width, height, colorMode, hdr, fullRange }
+}
+
+/** Shared numeric and crop boundary for CPU-decoded and GPU-resident inputs. */
+export function validateFrameBounds(width: number, height: number, transform: ResolvedTransform): void {
+  if (!safePositiveInteger(width) || !safePositiveInteger(height)) {
+    throw rendererError(ErrorCodes.RENDERER_FRAME_INVALID, 'The frame dimensions are invalid', false)
+  }
+  const crop = transform.crop
+  const cropRight = crop === null ? 0 : crop.x + crop.width
+  const cropBottom = crop === null ? 0 : crop.y + crop.height
+  if (crop && (!Number.isSafeInteger(cropRight) || !Number.isSafeInteger(cropBottom) || cropRight > width || cropBottom > height)) {
+    throw rendererError(ErrorCodes.RENDERER_RESIZE_INVALID, 'The renderer crop exceeds VideoFrame bounds', false)
+  }
 }
 
 export function safeCloseFrame(frame: VideoFrame): void {

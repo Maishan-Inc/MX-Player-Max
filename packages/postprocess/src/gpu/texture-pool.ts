@@ -40,6 +40,10 @@ export class TexturePool {
   get capacity(): number { return this.#capacity }
   get allocated(): number { return this.#slots.length }
   get inUse(): number { return this.#slots.filter((slot) => slot.inUse).length }
+  get allocatedBytes(): number { return this.#slots.reduce((sum,slot)=>sum+slot.width*slot.height*(this.#format==='rgba32float'?16:this.#format==='rgba16float'?8:4),0) }
+  trimFree(): void {
+    for (let i=this.#slots.length-1;i>=0;i--) { const slot=this.#slots[i]; if(slot&&!slot.inUse){slot.texture.destroy();this.#slots.splice(i,1)} }
+  }
 
   acquire(width: number, height: number): PooledTexture {
     if (this.#closed) throw new Error('Texture pool is closed')

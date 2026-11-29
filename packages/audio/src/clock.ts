@@ -21,6 +21,8 @@ export class AudioSampleClock implements MediaClock {
   #playbackRate = 1
   #running = false
   #underrun = false
+  #tailMediaTime: Micros | null = null
+  #tailContextTime: number | null = null
   #epoch = 0
   #closed = false
 
@@ -46,26 +48,43 @@ export class AudioSampleClock implements MediaClock {
     this.#sampleRate = sampleRate
     this.#renderedFrames = 0
     this.#underrun = false
+    this.#tailMediaTime = null
+    this.#tailContextTime = null
   }
 
   updateRenderedFrames(total: number): void {
     if (!Number.isSafeInteger(total) || total < this.#renderedFrames) throw audioError(ErrorCodes.AUDIO_OPERATION_FAILED, 'Rendered audio sample count is invalid', false)
     const advanced = total > this.#renderedFrames
     this.#renderedFrames = total
-    if (advanced) this.#underrun = false
+    if (advanced) { this.#underrun = false; this.#tailMediaTime = null; this.#tailContextTime = null }
+  }
+
+  /** After actual PCM is exhausted at decoder EOF, AudioContext times the silent video tail. */
+  finish(): void {
+    this.#ensureOpen()
+    if (this.#tailMediaTime !== null) return
+    this.#tailMediaTime = this.#mediaTime()
+    this.#tailContextTime = this.#safeContextTime()
   }
 
   noteUnderrun(value: boolean): void { this.#underrun = value }
-  play(): void { this.#ensureOpen(); this.#running = true }
-  pause(): void { this.#ensureOpen(); this.#running = false }
-  seek(time: Micros, epoch: number): void { this.#ensureOpen(); validateEpoch(epoch); this.#anchorTime = time; this.#renderedFrames = 0; this.#epoch = epoch; this.#underrun = false }
-  setPlaybackRate(rate: number): void { this.#ensureOpen(); validateRate(rate); this.#playbackRate = rate }
-  close(): void { this.#running = false; this.#closed = true }
+  play(): void { this.#ensureOpen(); if (this.#running) return; if (this.#tailMediaTime !== null) this.#tailContextTime = this.#safeContextTime(); this.#running = true }
+  pause(): void { this.#ensureOpen(); if (this.#tailMediaTime !== null) this.#anchorTail(); this.#running = false }
+  seek(time: Micros, epoch: number): void { this.#ensureOpen(); validateMicros(time); validateEpoch(epoch); this.#anchorTime = time; this.#renderedFrames = 0; this.#epoch = epoch; this.#underrun = false; this.#tailMediaTime = null; this.#tailContextTime = null }
+  setPlaybackRate(rate: number): void { this.#ensureOpen(); validateRate(rate); if (this.#tailMediaTime !== null) this.#anchorTail(); this.#playbackRate = rate }
+  close(): void { if (this.#closed) return; this.pause(); this.#closed = true }
 
   #mediaTime(): Micros {
+    if (this.#tailMediaTime !== null) {
+      const context = this.#safeContextTime()
+      const elapsed = this.#running && context !== null && this.#tailContextTime !== null ? Math.max(0, context - this.#tailContextTime) : 0
+      const value = this.#tailMediaTime + Math.round(elapsed * 1_000_000 * this.#playbackRate)
+      return Number.isSafeInteger(value) && value >= 0 ? value : Number.MAX_SAFE_INTEGER
+    }
     const value = this.#anchorTime + Math.round(this.#renderedFrames * 1_000_000 / this.#sampleRate)
     return Number.isSafeInteger(value) && value >= 0 ? value : Number.MAX_SAFE_INTEGER
   }
+  #anchorTail(): void { this.#tailMediaTime = this.#mediaTime(); this.#tailContextTime = this.#safeContextTime() }
 
   #safeContextTime(): number | null {
     try { const value = this.#contextTime(); return Number.isFinite(value) && value >= 0 ? value : null } catch { return null }

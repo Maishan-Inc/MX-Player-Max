@@ -5,9 +5,9 @@
     {
       "name": "@mx-player-max/audio",
       "directory": "packages/audio",
-      "testFiles": 9,
-      "tests": 37,
-      "passed": 37,
+      "testFiles": 11,
+      "tests": 76,
+      "passed": 76,
       "skipped": 0,
       "todo": 0
     },
@@ -32,9 +32,9 @@
     {
       "name": "@mx-player-max/core",
       "directory": "packages/core",
-      "testFiles": 27,
-      "tests": 143,
-      "passed": 143,
+      "testFiles": 33,
+      "tests": 190,
+      "passed": 190,
       "skipped": 0,
       "todo": 0
     },
@@ -48,11 +48,20 @@
       "todo": 0
     },
     {
+      "name": "@mx-player-max/decoder-wasm-dav1d",
+      "directory": "packages/decoder-wasm-dav1d",
+      "testFiles": 8,
+      "tests": 40,
+      "passed": 40,
+      "skipped": 0,
+      "todo": 0
+    },
+    {
       "name": "@mx-player-max/decoder-wasm-vpx",
       "directory": "packages/decoder-wasm-vpx",
-      "testFiles": 5,
-      "tests": 20,
-      "passed": 20,
+      "testFiles": 7,
+      "tests": 32,
+      "passed": 32,
       "skipped": 0,
       "todo": 0
     },
@@ -60,8 +69,8 @@
       "name": "@mx-player-max/decoder-webcodecs",
       "directory": "packages/decoder-webcodecs",
       "testFiles": 8,
-      "tests": 81,
-      "passed": 81,
+      "tests": 86,
+      "passed": 86,
       "skipped": 0,
       "todo": 0
     },
@@ -86,9 +95,9 @@
     {
       "name": "@mx-player-max/demux",
       "directory": "packages/demux",
-      "testFiles": 8,
-      "tests": 82,
-      "passed": 82,
+      "testFiles": 10,
+      "tests": 99,
+      "passed": 99,
       "skipped": 0,
       "todo": 0
     },
@@ -104,9 +113,9 @@
     {
       "name": "@mx-player-max/postprocess",
       "directory": "packages/postprocess",
-      "testFiles": 6,
-      "tests": 37,
-      "passed": 37,
+      "testFiles": 22,
+      "tests": 168,
+      "passed": 168,
       "skipped": 0,
       "todo": 0
     },
@@ -122,9 +131,9 @@
     {
       "name": "@mx-player-max/renderers",
       "directory": "packages/renderers",
-      "testFiles": 1,
-      "tests": 16,
-      "passed": 16,
+      "testFiles": 2,
+      "tests": 20,
+      "passed": 20,
       "skipped": 0,
       "todo": 0
     },
@@ -141,8 +150,8 @@
       "name": "@mx-player-max/strategy",
       "directory": "packages/strategy",
       "testFiles": 1,
-      "tests": 30,
-      "passed": 30,
+      "tests": 36,
+      "passed": 36,
       "skipped": 0,
       "todo": 0
     },
@@ -184,9 +193,9 @@
     }
   ],
   "totals": {
-    "testFiles": 107,
-    "tests": 724,
-    "passed": 724,
+    "testFiles": 144,
+    "tests": 1025,
+    "passed": 1025,
     "skipped": 0,
     "todo": 0
   }

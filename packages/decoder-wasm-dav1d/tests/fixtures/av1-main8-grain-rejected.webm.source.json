@@ -1,0 +1,112 @@
+{
+  "file": "tests\\media\\generated\\av1\\av1-main8-grain-rejected.webm",
+  "sha256": "eaf0f8effd2d43757f4bbb783f9946d8f91512b3f97ec1e885a591ca46350ce4",
+  "sizeBytes": 8646,
+  "command": [
+    "F:\\Kaifa\\MX-Player-Max\\.release-tmp\\tools\\ffmpeg-av1-attempt3\\ffmpeg.exe",
+    "-hide_banner",
+    "-nostdin",
+    "-n",
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc=size=320x180:rate=30",
+    "-t",
+    "1",
+    "-pix_fmt",
+    "yuv420p",
+    "-c:v",
+    "libaom-av1",
+    "-cpu-used",
+    "8",
+    "-threads",
+    "2",
+    "-row-mt",
+    "1",
+    "-crf",
+    "30",
+    "-aom-params",
+    "film-grain-test=1",
+    "F:\\Kaifa\\MX-Player-Max\\tests\\media\\generated\\av1\\av1-main8-grain-rejected.webm"
+  ],
+  "ffmpegVersion": "ffmpeg version 9.0.2-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers\nbuilt with gcc 16.2.0 (Rev3, Built by MSYS2 project)\nconfiguration: --enable-gpl --enable-version3 --enable-static --disable-w32threads --disable-autodetect --enable-cairo --enable-fontconfig --enable-iconv --enable-gnutls --enable-libxml2 --enable-gmp --enable-bzlib --enable-lzma --enable-zlib --enable-libsrt --enable-libssh --enable-libzmq --enable-avisynth --enable-sdl2 --enable-libwebp --enable-libx264 --enable-libx265 --enable-libxvid --enable-libaom --enable-libopenjpeg --enable-libvpx --enable-mediafoundation --enable-libass --enable-libfreetype --enable-libfribidi --enable-libharfbuzz --enable-libvidstab --enable-libvmaf --enable-libzimg --enable-amf --enable-cuda-llvm --enable-cuvid --enable-dxva2 --enable-d3d11va --enable-d3d12va --enable-ffnvcodec --enable-libvpl --enable-nvdec --enable-nvenc --enable-vaapi --enable-openal --enable-libgme --enable-libopenmpt --enable-libopencore-amrwb --enable-libmp3lame --enable-libtheora --enable-libvo-amrwbenc --enable-libgsm --enable-libopencore-amrnb --enable-libopus --enable-libspeex --enable-libvorbis --enable-librubberband\nlibavutil      61.  1.102 / 61.  1.102\nlibavcodec     63.  1.102 / 63.  1.102\nlibavformat    63.  1.102 / 63.  1.102\nlibavdevice    63.  1.102 / 63.  1.102\nlibavfilter    12.  1.102 / 12.  1.102\nlibswscale     10.  1.102 / 10.  1.102\nlibswresample   7.  1.102 /  7.  1.102\n\nExiting with exit code 0\n",
+  "ffmpegSha256": "3256173f3f8bffd7df12227c68adf68025edb1832273a9530688a7bb1ed8edec",
+  "archiveSha256": "60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba",
+  "sourceFiles": {
+    "tests\\media\\fixtures\\mp4-av1-main-8bit-aac.mp4": "0a23314493e35f5a8585d332d6177ad33977eff18a40a6aa7bf19842e340ee56",
+    "tests\\media\\fixtures\\mkv-av1-p0-8bit-opus.mkv": "fc26a3fbc6d578cea6ef64c0c4a9bc81f97082e002ff1b06e61cef3f3eab1526"
+  },
+  "probe": {
+    "streams": [
+      {
+        "index": 0,
+        "codec_name": "av1",
+        "codec_long_name": "Alliance for Open Media AV1",
+        "profile": "Main",
+        "codec_type": "video",
+        "codec_tag_string": "[0][0][0][0]",
+        "codec_tag": "0x0000",
+        "mime_codec_string": "av01.0.00M.08",
+        "width": 320,
+        "height": 180,
+        "coded_width": 320,
+        "coded_height": 180,
+        "has_b_frames": 0,
+        "sample_aspect_ratio": "1:1",
+        "display_aspect_ratio": "16:9",
+        "pix_fmt": "yuv420p",
+        "level": 0,
+        "color_range": "tv",
+        "field_order": "progressive",
+        "r_frame_rate": "30/1",
+        "avg_frame_rate": "30/1",
+        "time_base": "1/1000",
+        "start_pts": 0,
+        "start_time": "0.000000",
+        "extradata_size": 17,
+        "disposition": {
+          "default": 0,
+          "dub": 0,
+          "original": 0,
+          "comment": 0,
+          "lyrics": 0,
+          "karaoke": 0,
+          "forced": 0,
+          "hearing_impaired": 0,
+          "visual_impaired": 0,
+          "clean_effects": 0,
+          "attached_pic": 0,
+          "timed_thumbnails": 0,
+          "non_diegetic": 0,
+          "captions": 0,
+          "descriptions": 0,
+          "metadata": 0,
+          "dependent": 0,
+          "still_image": 0,
+          "multilayer": 0
+        },
+        "tags": {
+          "ENCODER": "Lavc63.1.102 libaom-av1",
+          "DURATION": "00:00:01.000000000"
+        }
+      }
+    ],
+    "format": {
+      "filename": "F:\\Kaifa\\MX-Player-Max\\tests\\media\\generated\\av1\\av1-main8-grain-rejected.webm",
+      "nb_streams": 1,
+      "nb_programs": 0,
+      "nb_stream_groups": 0,
+      "format_name": "matroska,webm",
+      "format_long_name": "Matroska / WebM",
+      "start_time": "0.000000",
+      "duration": "1.000000",
+      "size": "8646",
+      "bit_rate": "69168",
+      "probe_score": 100,
+      "tags": {
+        "ENCODER": "Lavf63.1.102"
+      }
+    }
+  },
+  "meaning": "Video-only/WebM/continuous files are remuxed real AV1 compressed fixtures. Odd/10-bit/grain sources are deterministic FFmpeg lavfi testsrc encoded by libaom; playback never uses looping seek."
+}

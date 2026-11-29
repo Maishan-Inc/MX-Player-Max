@@ -12,7 +12,7 @@ export async function sourceFingerprint(root) {
   for (const name of [...new Set(names)].sort()) {
     let bytes = await readFile(path.join(root, name))
     // Git checks out text with platform-specific endings. Hash normalized text and exact binary bytes.
-    if (/\.(?:[cm]?js|tsx?|json|ya?ml|md|css|html|ps1|sh|c|h|conf|txt)$/.test(name) || !path.extname(name)) bytes = Buffer.from(bytes.toString('utf8').replaceAll('\r\n', '\n'))
+    if (/\.(?:[cm]?js|[cm]?tsx?|json|ya?ml|md|css|html|ps1|sh|c|h|conf|txt)$/.test(name) || !path.extname(name)) bytes = Buffer.from(bytes.toString('utf8').replaceAll('\r\n', '\n'))
     hash.update(name).update('\0').update(createHash('sha256').update(bytes).digest()).update('\0')
   }
   return hash.digest('hex')

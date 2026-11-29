@@ -196,6 +196,11 @@ export interface PlayerUiLabels {
   readonly aiEnhance: string
   readonly aiSuperResolution: string
   readonly aiInterpolation: string
+  readonly aiLoadingModels: string
+  readonly aiCalibrating: string
+  readonly aiDegraded: string
+  readonly aiFailed: string
+  readonly aiBudgetExceeded: string
   /** Shown under a toggle the current renderer cannot support. */
   readonly aiUnavailableRendererPath: string
   /** Shown when the host did not configure a model root. */
@@ -249,6 +254,7 @@ export const DEFAULT_LABELS: PlayerUiLabels = {
   contextMenu: 'Player menu', loop: 'Loop', miniPlayer: 'Miniplayer', exitMiniPlayer: 'Exit miniplayer', copyVideoUrl: 'Copy video URL', copyVideoUrlAtTime: 'Copy video URL at current time', copyEmbedCode: 'Copy embed code', copyDebugInfo: 'Copy debug info', troubleshoot: 'Troubleshoot playback issue', copied: 'Copied to the clipboard', copyFailed: 'The clipboard is unavailable',
   statsVideoId: 'Video ID / sCPN', statsViewport: 'Viewport / Frames', statsResolution: 'Current / Optimal Res', statsVolume: 'Volume / Normalized', statsCodecs: 'Codecs', statsColor: 'Color', statsConnection: 'Connection Speed', statsNetwork: 'Network Activity', statsBufferHealth: 'Buffer Health', statsMystery: 'Mystery Text', statsDate: 'Date', statsFrames: '{dropped} dropped of {total}', statsUnknown: 'n/a',
   aiEnhance: 'AI enhancement', aiSuperResolution: 'Super resolution', aiInterpolation: 'Frame interpolation',
+  aiLoadingModels: 'Loading AI models', aiCalibrating: 'Calibrating AI at this video size', aiDegraded: 'AI workload reduced to keep playback responsive', aiFailed: 'AI failed; ordinary playback restored. You can retry.', aiBudgetExceeded: 'AI exceeds the frame budget and remains enabled; frames may drop.',
   renderMode: 'Render mode', renderModeNative: 'Native playback', renderModeWebGpu: 'WebGPU custom pipeline', renderModeFallback: 'WebGL2 custom pipeline',
   renderModeHint: 'AI enhancement runs only on the WebGPU custom pipeline.',
   aiUnavailableRendererPath: 'Switch the render mode to the WebGPU custom pipeline to enable this.',

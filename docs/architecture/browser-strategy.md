@@ -1,5 +1,7 @@
 # Chrome、Firefox、Safari 浏览器最优策略
 
+Windows Chrome 158.0.8127.37 的 v6 内部验收覆盖 restricted VP9 P0/P2、dav1d AV1 Main8 420 与候选回退。连续 VP9/AV1 + Opus 片源是320×180，渲染画布641×359；独立奇数像素样本另测。见[原始记录与兼容范围](../development/evidence/rife-vp9-av1-2026-11-15/v6-a-and-codec-evidence-2026-11-29.md)。这些实测不改变生产审查门禁、Firefox/物理 Safari 或 HDR 状态。
+
 ## 1. 基本原则
 
 浏览器不是解码器选择器，媒体格式和播放目标才是第一输入。浏览器与设备能力决定候选是否可用，以及候选之间的性能评分。

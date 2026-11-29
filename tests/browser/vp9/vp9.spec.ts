@@ -1,6 +1,9 @@
 import { writeFile } from 'node:fs/promises'
 import { expect, test } from '@playwright/test'
 import type { Vp9BrowserResult, Vp9Probe } from './harness'
+import { configureVp9ChromePriority } from './chrome-priority'
+
+test.beforeEach(async ({ page }) => { await configureVp9ChromePriority(page) })
 
 for (const isolated of [false, true]) test(`transfers VP9 profile 2 I420P10 after consecutive seeks (${isolated ? 'isolated' : 'non-isolated'})`, async ({ page }) => {
   const pageErrors: string[] = []

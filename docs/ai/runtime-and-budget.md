@@ -1,131 +1,39 @@
-# 运行时调度与降级治理
+# AI 校准与帧预算
 
-AI 特性的质量决策需要三方协调：`capabilities`（启播前探测）、`strategy`（启播时选择）、`postprocess/governor`（播放中自适应）。三方职责不可混淆。
+2026-11-22 已采用相邻输出时隙修复。两张输出排队时，最近30次wall完成延迟包含先前GPU提交与CPU交付；下一相邻网格尚未落后媒体主时钟时继续生成，已经落后且完成延迟超过目标周期时才沿用原预测追赶。原完成延迟诊断、0.6预算、50ms、两输出上限和完整模型/精度保持。新源码重新验证所有适用门禁及十例1800秒，不继承下方6d0e长跑或独立候选资格。
 
-## 职责切分
+2026-11-22 预算未调整：当前6d0e/3f4d修订十例各1800秒已经结束，原六档和A固定长期稳定性通过；B非隔离因一次真实音频欠载失败，C双环境平均通过但最长13.306/68.277秒连续低速保留。[当前完整审计](../development/evidence/rife-vp9-av1-2026-11-15/source-feature-final-2026-11-22-1795279954773/long-audit.json)仍使用0.6预算、50ms迟到、57FPS/97%PCM门槛；没有把GPU完成、rAF或降低负载后的普通播放冒充AI能力。独立绑定复用候选尚未改变正常执行器。下方实现/历史结果按各自日期理解。
 
-### (a) capabilities：仅探测
+2026-11-21：源帧 encoder 复用只保存当前两张不可变 CPU VideoFrame 的完整 f32 特征，键含对象身份、epoch、原始宽高；阶段不拿上传池 GPUTexture 身份作为缓存键。全部五个 IFBlock、完整输入及 0.6/50 ms 预算和迟到规则保持。校准/恢复不提供缓存身份，继续执行完整模型；自定义 encoder 不等价、分支读取 encoder 中间节点或 retained encoder 请求时绕过复用。图借用特征，cache owner 统一归还，generation 隔离旧失败。
 
-```typescript
-export interface WebGpuFeatureSnapshot {
-  readonly available: boolean
-  readonly float32Filterable: boolean        // Anime4K 必需
-  readonly shaderF16: boolean                // ~2x 内存带宽节省
-  readonly maxComputeWorkgroupStorageSize: number
-  readonly maxTextureDimension2d: number
-  readonly maxBufferSize: number
-  readonly importExternalTexture: boolean    // Firefox stable = false
-  readonly adapterVendor: string | null
-  readonly adapterArchitecture: string | null
-  readonly isFallbackAdapter: boolean        // 关键：true 时必须拒绝 AI
-}
-```
+验收曲线 `at` 和 PCM/有效 AI 时长采用与累计计数同一次页面快照的 `elapsedMs`，`hostAt` 保留主机收到响应的时间。最终 FPS 和 draw FPS 使用各自最终快照的同一页面边界，避免网络/调度回复延迟制造低速窗口；不添加最后极短的零提交窗口。原 v3 失败报告不重算为通过，A 固定绝对/相对 300 秒条件与新长期必须重新执行。profile 默认观察此复用，`--cache=false` 保留完整参考执行；节点热点按实际 node id 合并，不把缓存节点写成 GPU pass。
 
-**规则**：
-- WebGPU 缺席时不得抛错——返回 `available: false`
-- Fallback adapter 上**必须**标记 `isFallbackAdapter: true`——软件光栅器跑实时 AI 只会卡死
-- 不得做任何选择——探测是纯数据的
+2026-11-21，正常SDK播放通过可选提交hook把GPU工作与一次预取衔接，最多两张模型输出在途。真实完成后才累计增强和插帧，并记录从请求至completion的wall成本；它包含有界GPU排队，不能作为单图GPU耗时。默认等待接口、完整模型校准和原0.6预算保持，profile执行器继续等待真实完成。SR消费结束前不归还RIFE中间纹理；暂停切换等待晚到句柄，完成后重新检查音频时钟/epoch/50ms迟到阈值。
 
-**既有缺陷**（本次修正）：
-- `packages/capabilities/src/index.ts:20`：`'gpu' in navigator` ≠ 可用。需真实 `requestAdapter()`。
-- `packages/capabilities/src/index.ts:29`：`wasmSimd: false` 硬编码。需真正探测 WebAssembly SIMD。
+模型完成账由`diagnostics.gpuCompletions`记录，实际绘制完成在独立工装按render command fence观察，计算提交、绘制完成和短窗口FPS各自保留。工装不增加GPU命令，附加完成通知的开销另做开关对照；fence完成不是物理屏幕扫描。合并候选B/C短测通过仅适用于其ccce构建，正式新源码和1800秒仍待共同身份验收。[任务清单](../development/rife-vp9-av1-tasks-2026-11-15.md)保留此前低速与音频失败。
 
-### (b) strategy：静态提议
+当前实测资格见 [第二轮验收](../development/rife-round2-acceptance-2026-11-15.md)。旧 c917 长跑的 renderer 后续像素复核失败，原报告保留为历史计数证据；完整模型数值、当前像素/生命周期门禁与共同修订的正式长跑分别记录，不能混用。
 
-`createCandidates()` 在 `intent === 'ai-enhance'` 时的行为：
+能力探测只给出事实，策略只提议候选；postprocess/governor 用实际模型成本管理阶段。浏览器名称不会直接选择解码器或决定 AI 性能。
 
-1. **排除 `html-video` 候选**——原生路径不支持 AI（见 ADR-0003）
-2. **强制 `renderer: 'webgpu'`**——WebGL2/Canvas2D 无法运行 compute shader，无 WebGPU 时 AI 候选需被淘汰而非降级
-3. 由 `CapabilitySnapshot.webGpuFeatures` 提议起始 `AiQualityTier`：
-   - 高端独显 + `shaderF16` + `float32Filterable` → 建议 `high`
-   - Apple Silicon → 建议 `medium`
-   - 集显 → 建议 `low`
-   - Fallback adapter → `off`（不提议 AI）
+`AiPipeline.calibrate(device,width,height)` 用当前尺寸、完整模型和 GPU 完成等待测量。没有解码帧时创建两张不同的校准纹理；有解码帧时借用上游帧。首次模型加载、图构建及三个预热周期排除在稳态之外；七个真实节奏周期取中位数。周期包含原始端点和合成相位，24→60、30→60 的成本比例不同。
 
-**strategy 是纯函数**：同输入 → 同输出，不持有状态，不测量性能。
+校准和恢复探测通过可选 `TemporalStage.synthesizeForCalibration` 运行完整模型；非端点相位跨硬切也不能替换为保留原帧。没有保护分支的插件使用 `synthesize` 后备。模型测量绕过切镜头检测读回，不增加保护、增强或插帧播放计数；正常播放的检测成本仍计入运行时预算和整机验收。epoch、关闭或设备丢失使在途测量归还输出后停止，不继续执行旧 SR 或后续周期。
 
-### (c) postprocess/governor：运行时自适应
+AI 输出成本预算为 `1000 / targetFps × frameBudgetRatio`，默认 ratio=0.6。超出预算的 85% 时，启用自适应的组合先实际测量 SR 单项，再降为 low（完整 SR，无 RIFE）；单项也超预算则关闭并明确报告 degraded。high/medium/ultra 使用同一模型，不以更换状态名称假装降低负载。恢复每五秒真实探测候选负载；持续低于预算 50% 十秒并满足三十秒冷却后恢复，用户关掉的阶段不会自动开启。
 
-**这是真正的运行时环路**，有状态且持续，是 `capabilities` 和 `strategy` 都无法承载的新增职责。
+运行时以三十帧平均输出成本处理原始端点和合成帧的不同成本。Seek 冻结治理，恢复播放后解冻。`allowDegradation=false` 保持用户请求的完整模型并报告超预算；它不承诺 FPS，也不阻止模型或设备错误后的可靠回退。`maxTier=low` 禁止 RIFE，off 禁止 AI。
 
-```typescript
-export interface FrameBudgetGovernor {
-  calibrate(device: GPUDevice, width: number, height: number): Promise<AiQualityTier>
-  record(stageMs: number, budgetMs: number): void
-  readonly tier: AiQualityTier
-  readonly onTierChange: (listener: (tier: AiQualityTier) => void) => () => void
-}
-```
+输出节奏由唯一媒体主时钟控制：音频内容使用 AudioWorklet 实际 PCM 消费计数，无音频才使用媒体墙钟。`auto` 为源 FPS×2（上限60）；固定 60/120 规划相应时隙。播放倍速改变时隙的媒体跨度，rAF 不当作输出帧率。实际 GPU 不够快时丢时隙并报告实测 FPS。
 
-## Governor 策略
+最近30次实际输出平均完成延迟超过一个时隙、且下一相邻网格已经落后媒体主时钟时，下一请求按预计完成时刻提前到时钟之后，再落在相同目标网格上。仍在时钟前方的下一时隙继续生成，避免把有界排队延迟误当作吞吐不足。完成后仍按原50ms阈值复核并呈现或丢弃；倍速和24→60的实际中间帧成本、短窗口与吞吐边界分别记录。
 
-### 校准（启动时）
+加载、校准、切换排队执行，并暂停旧呈现、等待在途 GPU 输出归还。诊断及完整 SDK 操作见 [API](../api/ai-postprocess.md)。资源字节是实际 GPU buffer/纹理分配尺寸计算；NVIDIA 遥测是全卡数据，JS Heap 是独立指标。
 
-以真实播放分辨率跑约 10 帧合成基准，取中位数：
+SR单项跨呈现抖动预取下一真实源帧。RIFE在端点时隙用可选`preparePair`提前进行稀疏色差/亮度结构检测，缓存帧身份/PTS/epoch；完整检测wall成本仍记录并计入播放负载，不降低模型输入尺寸。保留A不计真实插帧，后续真实SR单独计增强；detected/held只在实际合成保护请求时增加，sampled包含端点预取成功结果，校准/恢复仍绕过检测。reset/close使旧检测不能启动模型。平坦灰场切换、闪光和超出采样位移的运动仍有歧义；`sceneCutProtection: 'off'`保留原完整模型行为。
 
-```
-预算 = 1000 / displayHz × frameBudgetRatio
-60Hz → 16.7ms → 60% = 10ms
-120Hz → 8.3ms → 60% = 5ms
-144Hz → 6.9ms → 60% = 4.1ms
-```
+GPU 完成计时采用 `onSubmittedWorkDone()` 加 wall clock，一图一次提交/一次 fence。它包含驱动和 CPU 调度误差；不能把 profile 推理倒数当成真实视频 FPS。真实视频与六组 AI 长跑见 [验收报告](../development/ai-usability-acceptance-2026-11-14.md)。
 
-选择低于 **60% 预算** 的最高可用 tier。
+默认 `sceneCutDetection: 'planar-preferred'` 仅在明确I4208、BT709 matrix/primaries/transfer和fullRange时使用完整coded平面`copyTo`后的32×18稀疏采样，中心对齐双线性chroma重建保留1LSB检测门禁。NV12、未知色彩、10-bit/HDR及复制失败使用GPU检测；复制失败在当前stage禁用平面路径。CPU缓冲最多128MiB、最多两张缓存网格和两个准备帧对，克隆由检测器关闭；720p实际复制缓冲1,382,400字节，与GPU资源分开报告。`samplingBackend`、`cpuReadbackBytes`和`planarFallbacks`允许核对实际路径。平面复制及CPU检测仍在真实播放负载内，完整RIFE输入和精度不变，`'gpu'`可显式重现参考检测。
 
-**60% 不是随便选的**：留 40% 给解码、合成、浏览器渲染和页面 JS。低于 50% 时会因任何瞬时抖动而掉入降级循环，高于 70% 时几乎不达实时。Amazon IVS 在类似场景下实测约 8–9ms（1080p → 4K），落在 16.7ms 的约 50%。
-
-### 快速降级（degrade fast）
-
-每 30 帧滑动窗口中位数超过预算 **85%** → 立即降档：
-
-1. **先关闭插帧**，保留超分
-   - 理由：画面锐利但卡顿远比柔和但流畅更糟
-   - 策略失败时最可见的不是分辨率，是掉帧
-2. **降低超分档位**：ultra→high→medium→low
-3. **最后关闭超分**：回到原始分辨率
-4. 超过 `maxTier` 的超分 + 插帧组合直接拒绝
-
-### 缓慢升级（recover slow）
-
-低于预算 **50%** 持续 10 秒 → 升一档：
-
-- 每 30 秒最多升一档，**防止振荡**
-- 振荡的危害大于低一档：用户会注意到反复的质量变化，而不是稳定的较低质量
-
-### 边界情况
-
-- **Seek 期间不降档**：seek 瞬时开销（解码器 reset、纹理池重建）会造成假阳性
-- **静默降级被禁止**：档位变化必须作为 SDK 事件上报。`docs/architecture/subtitle-pipeline.md:25` 已要求字幕降级为明确行为，AI 降级同理
-- **设备丢失**：GPU 丢失后 governor 标记为 off，播放器回到 passthrough——对齐 AGENTS.md §5「回退必须保留当前 source」
-
-## 测量方式
-
-优先级：
-1. **`GPUQueue.timestamp-query`**（accurate，零额外开销）→ 当 `timestamp-query` 特性可用时
-2. **`onSubmittedWorkDone()` + wall clock**（rough，adds latency）→ 作为 fallback
-3. **`requestVideoFrameCallback` callbacks**（仅 HTMLVideo 路径，AI 不可用时）→ 不适用
-
-当前实现走第 2 条：`Rt4kSrGraphExecutor` 把整张图录进**一个** command encoder 并只提交一次，
-帧内唯一的 fence 是末尾那次 `onSubmittedWorkDone()`——它同时是 governor 的测量点。逐 pass
-同步会把 22 层变成每帧 22 次 CPU↔GPU 往返，因此
-`packages/postprocess/tests/model-graph.test.ts` 用回归测试锁定「一次 encoder、一次 submit、
-一次 fence」这个不变量。改用 `timestamp-query` 时可以连这一次 fence 一起去掉。
-
-## 依赖关系
-
-Governor 是一个叶子——只依赖浏览器的 GPU API，不依赖 `core`、`strategy` 或 `renderers`。它由 `postprocess/chain.ts` 在运行时创建并注入：
-
-```typescript
-// chain.ts
-const governor = createFrameBudgetGovernor(options)
-governor.onTierChange((tier) => sdk.emit('quality-change', { tier }))
-const chain = createAiPipeline({ interpolation, superResolution, governor })
-
-// 呈现循环中
-presentationLoop() {
-  const t = audioClock.time()
-  const frame = await chain.frameAt(t, currentEpoch)  // governor 在此测量
-  governor.record(frame.computeTime, budgetMs)
-  renderer.render(frame)
-}
-```
+本轮同条件300秒改善验证通过，尾60秒滚动检测p95最大从4.80/5.33ms降到0.70/0.73ms，采样开始后renderer丢帧和低于57FPS窗口为0。新720p组合输出1440p和持续1.25倍速仍分别只有约44.59/34.83FPS和46.41/46.65FPS，不能因检测优化宣称60FPS。完整证据、固定标准及长期验证状态见 [第二轮任务](../development/rife-vp9-av1-tasks-2026-11-15.md)。

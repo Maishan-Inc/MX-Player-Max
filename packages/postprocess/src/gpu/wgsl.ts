@@ -6,6 +6,104 @@ export type PackedActivationFormat = 'rgba16float' | 'rgba32float'
 /** The storage format every packed kernel below declares as shipped. */
 export const PACKED_ACTIVATION_FORMAT: PackedActivationFormat = 'rgba16float'
 
+/** Compile fixed model loop bounds rather than rediscovering them per texel. */
+export function specializePackedConvolution(inputChannels: number, outputChannels: number, kernel: number, stride: number): string {
+  const code = PACKED_CONVOLUTION_WGSL
+    .replace('weights: array<f32>', 'weights: array<vec4<f32>>')
+  const start = code.indexOf('@compute @workgroup_size(8, 8, 1)')
+  const fast = code.slice(0, start) + `
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= params.outputWidth || gid.y >= params.outputHeight || gid.z >= params.outputGroups) { return; }
+  let base = gid.z * 4u;
+  var values = vec4<f32>(bias[base], bias[base + 1u], bias[base + 2u], bias[base + 3u]);
+  let radius = i32(params.kernel / 2u);
+  let source = vec2<i32>(gid.xy * params.stride);
+  for (var group = 0u; group < (params.inputChannels + 3u) / 4u; group++) {
+    for (var ky = 0u; ky < params.kernel; ky++) {
+      for (var kx = 0u; kx < params.kernel; kx++) {
+        let p = source + vec2<i32>(i32(kx) - radius, i32(ky) - radius);
+        let inside = all(p >= vec2<i32>(0)) && p.x < i32(params.inputWidth) && p.y < i32(params.inputHeight);
+        var samples = vec4<f32>(0.0);
+        if (inside || params.padMode == 1u) {
+          samples = textureLoad(inputTex, clamp(p, vec2<i32>(0), vec2<i32>(i32(params.inputWidth)-1, i32(params.inputHeight)-1)), i32(group), 0);
+        } else if (params.padMode == 2u) {
+          let c = group * 4u;
+          samples = vec4<f32>(padValues[c], padValues[c+1u], padValues[c+2u], padValues[c+3u]);
+        }
+        for (var lane = 0u; lane < 4u; lane++) {
+          let c = group * 4u + lane;
+          if (c < params.inputChannels) { values += samples[lane] * weights[(gid.z * params.inputChannels + c) * params.kernel * params.kernel + ky * params.kernel + kx]; }
+        }
+      }
+    }
+  }
+  var packed = vec4<f32>(0.0);
+  for (var lane = 0u; lane < 4u; lane++) {
+    if (base + lane >= params.outputChannels) { continue; }
+    var value = values[lane];
+    if (params.actAfterResidual != 0u) {
+      if (params.residual != 0u) { value += textureLoad(residualTex, vec2<i32>(gid.xy), i32(gid.z), 0)[lane]; }
+      packed[lane] = act(value);
+    } else {
+      packed[lane] = act(value);
+      if (params.residual != 0u) { packed[lane] += textureLoad(residualTex, vec2<i32>(gid.xy), i32(gid.z), 0)[lane]; }
+    }
+  }
+  textureStore(outputTex, vec2<i32>(gid.xy), i32(gid.z), packed);
+}`
+  return fast
+    .replaceAll('params.inputChannels', `${inputChannels}u`)
+    .replaceAll('params.outputChannels', `${outputChannels}u`)
+    .replaceAll('params.kernel', `${kernel}u`)
+    .replaceAll('params.stride', `${stride}u`)
+}
+
+export function specializePackedTransposedConvolution(inputChannels: number, outputChannels: number, kernel: number, stride: number, contiguous = false): string {
+  if (contiguous && kernel === 4 && stride === 2 && inputChannels % 4 === 0) {
+    return fixedTransposedShader(PACKED_TRANSPOSED_CONVOLUTION_WGSL, inputChannels, outputChannels, true)
+  }
+  const code = PACKED_TRANSPOSED_CONVOLUTION_WGSL.replace('weights: array<f32>', 'weights: array<vec4<f32>>')
+  const start = code.indexOf('@compute @workgroup_size(8, 8, 1)')
+  const specialized = (code.slice(0, start) + `
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= params.outputWidth || gid.y >= params.outputHeight || gid.z >= params.outputGroups) { return; }
+  let base = gid.z * 4u;
+  var values = vec4<f32>(bias[base], bias[base+1u], bias[base+2u], bias[base+3u]);
+  let stride = i32(params.stride);
+  let pad = i32(params.pad);
+  for (var ky = 0u; ky < params.kernel; ky++) {
+    let ny = i32(gid.y) + pad - i32(ky);
+    if (ny < 0 || ny % stride != 0 || ny / stride >= i32(params.inputHeight)) { continue; }
+    for (var kx = 0u; kx < params.kernel; kx++) {
+      let nx = i32(gid.x) + pad - i32(kx);
+      if (nx < 0 || nx % stride != 0 || nx / stride >= i32(params.inputWidth)) { continue; }
+      for (var group = 0u; group < (params.inputChannels+3u)/4u; group++) {
+        let samples = textureLoad(inputTex, vec2<i32>(nx/stride, ny/stride), i32(group), 0);
+        for (var lane = 0u; lane < 4u; lane++) {
+          let c = group*4u+lane;
+          if (c < params.inputChannels) { values += samples[lane] * weights[(gid.z*params.inputChannels+c)*params.kernel*params.kernel+ky*params.kernel+kx]; }
+        }
+      }
+    }
+  }
+  var packed = vec4<f32>(0.0);
+  for (var lane = 0u; lane < 4u; lane++) { if (base+lane < params.outputChannels) { packed[lane] = act(values[lane]); } }
+  textureStore(outputTex, vec2<i32>(gid.xy), i32(gid.z), packed);
+}`)
+  .replaceAll('params.inputChannels', `${inputChannels}u`).replaceAll('params.outputChannels', `${outputChannels}u`)
+  .replaceAll('params.kernel', `${kernel}u`).replaceAll('params.stride', `${stride}u`)
+  if (!contiguous) return specialized
+  // Same ascending legal tap/channel order as the reference; only index/layout changes.
+  return specialized
+    .replace(`for (var ky = 0u; ky < ${kernel}u; ky++)`, `for (var ky = u32(i32(gid.y) + pad) % ${stride}u; ky < ${kernel}u; ky += ${stride}u)`)
+    .replace(`for (var kx = 0u; kx < ${kernel}u; kx++)`, `for (var kx = u32(i32(gid.x) + pad) % ${stride}u; kx < ${kernel}u; kx += ${stride}u)`)
+    .replace('ny < 0 || ny % stride != 0 ||', 'ny < 0 ||')
+    .replace('nx < 0 || nx % stride != 0 ||', 'nx < 0 ||')
+    .replace(`(gid.z*${inputChannels}u+c)*${kernel}u*${kernel}u+ky*${kernel}u+kx`, `(gid.z*${kernel}u*${kernel}u+ky*${kernel}u+kx)*${inputChannels}u+c`)
+}
+
 /**
  * Retarget a packed kernel's activation storage.
  *
@@ -113,6 +211,22 @@ fn pixelShuffleX2(@builtin(global_invocation_id) gid: vec3<u32>) {
   textureStore(outputTex, vec2<i32>(gid.xy), vec4<f32>(value));
 }`
 
+/** Shared scalar activation code for the reference and paired convolutions. */
+export const PACKED_ACTIVATION_FUNCTIONS = `fn erfApprox(x: f32) -> f32 {
+  let sign = select(1.0, -1.0, x < 0.0);
+  let a = abs(x);
+  let t = 1.0 / (1.0 + 0.3275911 * a);
+  let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+  return sign * (1.0 - poly * exp(-a * a));
+}
+fn act(value: f32) -> f32 {
+  if (params.activation == 1u) { return max(value, 0.0); }
+  if (params.activation == 2u) { return select(value, value * params.leakySlope, value < 0.0); }
+  if (params.activation == 3u) { return 0.5 * value * (1.0 + erfApprox(value * 0.7071067811865476)); }
+  return value;
+}
+`
+
 /**
  * Full-channel packed tensor kernels used by the MXAI graph executor. Four
  * channels are stored in each rgba16float array layer, so the same shader
@@ -146,20 +260,7 @@ fn inputAt(x: i32, y: i32, channel: u32) -> f32 {
   return value[channel & 3u];
 }
 /** Abramowitz & Stegun 7.1.26 error function, max |error| about 1.5e-7. */
-fn erfApprox(x: f32) -> f32 {
-  let sign = select(1.0, -1.0, x < 0.0);
-  let a = abs(x);
-  let t = 1.0 / (1.0 + 0.3275911 * a);
-  let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-  return sign * (1.0 - poly * exp(-a * a));
-}
-fn act(value: f32) -> f32 {
-  if (params.activation == 1u) { return max(value, 0.0); }
-  if (params.activation == 2u) { return select(value, value * params.leakySlope, value < 0.0); }
-  if (params.activation == 3u) { return 0.5 * value * (1.0 + erfApprox(value * 0.7071067811865476)); }
-  return value;
-}
-fn index(outChannel: u32, inChannel: u32, ky: u32, kx: u32) -> u32 {
+${PACKED_ACTIVATION_FUNCTIONS}fn index(outChannel: u32, inChannel: u32, ky: u32, kx: u32) -> u32 {
   return (((outChannel * params.inputChannels + inChannel) * params.kernel + ky) * params.kernel + kx);
 }
 @compute @workgroup_size(8, 8, 1)
@@ -168,17 +269,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let radius = i32(params.kernel / 2u);
   let source = vec2<i32>(i32(gid.x * params.stride), i32(gid.y * params.stride));
   var packed = vec4<f32>(0.0);
-  for (var lane = 0u; lane < 4u; lane += 1u) {
-    let outChannel = gid.z * 4u + lane;
-    if (outChannel >= params.outputChannels) { continue; }
-    var value = bias[outChannel];
-    for (var inChannel = 0u; inChannel < params.inputChannels; inChannel += 1u) {
-      for (var ky = 0u; ky < params.kernel; ky += 1u) {
-        for (var kx = 0u; kx < params.kernel; kx += 1u) {
-          value += inputAt(source.x + i32(kx) - radius, source.y + i32(ky) - radius, inChannel) * weights[index(outChannel, inChannel, ky, kx)];
-        }
+  let base = gid.z * 4u;
+  var values = vec4<f32>(bias[base], bias[base + 1u], bias[base + 2u], bias[base + 3u]);
+  // Read the input once for the four output lanes. Accumulation order for each
+  // lane remains channel/ky/kx, matching the scalar oracle.
+  for (var inChannel = 0u; inChannel < params.inputChannels; inChannel += 1u) {
+    for (var ky = 0u; ky < params.kernel; ky += 1u) {
+      for (var kx = 0u; kx < params.kernel; kx += 1u) {
+        let sample = inputAt(source.x + i32(kx) - radius, source.y + i32(ky) - radius, inChannel);
+        let w = vec4<f32>(weights[index(base, inChannel, ky, kx)], weights[index(base + 1u, inChannel, ky, kx)], weights[index(base + 2u, inChannel, ky, kx)], weights[index(base + 3u, inChannel, ky, kx)]);
+        values += sample * w;
       }
     }
+  }
+  for (var lane = 0u; lane < 4u; lane += 1u) {
+    if (base + lane >= params.outputChannels) { continue; }
+    var value = values[lane];
     if (params.actAfterResidual != 0u) {
       if (params.residual != 0u) { value += textureLoad(residualTex, vec2<i32>(gid.xy), i32(gid.z), 0)[lane]; }
       packed[lane] = act(value);
@@ -556,3 +662,42 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   out.a = 1.0;
   textureStore(outputTex, coord, clamp(out, vec4<f32>(0.0), vec4<f32>(1.0)));
 }`
+
+/** Exact legal taps in ascending ky/kx/channel/lane order; no precision change. */
+const tapOffsets = [[0, 0], [2, 0], [0, 2], [2, 2]] as const
+
+function fixedTransposedShader(reference: string, inputChannels: number, outputChannels: number, separateParity: boolean): string {
+  if (!Number.isSafeInteger(inputChannels) || inputChannels <= 0 || inputChannels % 4 || !Number.isSafeInteger(outputChannels) || outputChannels <= 0) throw new Error('Unsupported fixed transposed channel shape')
+  const prefix = reference.slice(0, reference.indexOf('@compute @workgroup_size(8, 8, 1)')).replace('weights: array<f32>', 'weights: array<vec4<f32>>')
+  const taps = tapOffsets.map(([dx, dy], index) => `
+  {
+    let p = anchor - vec2<i32>(${dx / 2}, ${dy / 2});
+    if (all(p >= vec2<i32>(0)) && p.x < i32(params.inputWidth) && p.y < i32(params.inputHeight)) {
+      let firstWeight = (group * 16u + (firstTap.y + ${dy}u) * 4u + firstTap.x + ${dx}u) * ${inputChannels}u;
+      for (var inputGroup = 0u; inputGroup < ${inputChannels / 4}u; inputGroup++) {
+        let samples = textureLoad(inputTex, p, i32(inputGroup), 0);
+        let weight = firstWeight + inputGroup * 4u;
+        values += samples.x * weights[weight];
+        values += samples.y * weights[weight + 1u];
+        values += samples.z * weights[weight + 2u];
+        values += samples.w * weights[weight + 3u];
+      }
+    }
+  } // ascending legal tap ${index}
+`).join('')
+  return prefix + `
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  ${separateParity ? 'let group = gid.z / 4u;\n  let position = gid.xy * 2u + vec2<u32>(gid.z % 2u, (gid.z / 2u) % 2u);' : 'let group = gid.z;\n  let position = gid.xy;'}
+  if (position.x >= params.outputWidth || position.y >= params.outputHeight || group >= params.outputGroups) { return; }
+  let base = group * 4u;
+  var values = vec4<f32>(bias[base], bias[base + 1u], bias[base + 2u], bias[base + 3u]);
+  let firstTap = (position + vec2<u32>(params.pad)) % vec2<u32>(2u);
+  let anchor = (vec2<i32>(position) + vec2<i32>(i32(params.pad)) - vec2<i32>(firstTap)) / vec2<i32>(2);
+${taps}
+  var packed = vec4<f32>(0.0);
+  for (var lane = 0u; lane < 4u; lane++) { if (base + lane < ${outputChannels}u) { packed[lane] = act(values[lane]); } }
+  textureStore(outputTex, vec2<i32>(position), i32(group), packed);
+}
+`
+}

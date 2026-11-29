@@ -214,7 +214,7 @@ function createCandidates(
     }
   }
 
-  if (!aiIntent && renderer && supportsRequiredWasmDecoders(context)) {
+  if (renderer && supportsRequiredWasmDecoders(context)) {
     const frameOutput = context.wasmFrameOutput
     if (!decoderFrameOutputUsable(frameOutput)) {
       /**
@@ -233,6 +233,9 @@ function createCandidates(
       })
     } else {
       const reasons = ['declared-wasm-decoder', `renderer:${renderer}`]
+      const mixedAudio = context.media.query.audio !== null && context.wasmAudioBackend === 'webcodecs'
+      if (mixedAudio) reasons.push('audio-backend:webcodecs')
+      if (aiIntent && (renderer !== 'webgpu' || context.snapshot.webGpuFeatures.isFallbackAdapter)) reasons.push('ai-passthrough-fallback')
       let score = intent === 'normal' || intent === 'low-power' ? 10 : 40
       if (context.snapshot.wasmSimd) {
         score += 10
@@ -247,10 +250,11 @@ function createCandidates(
         kind: 'wasm',
         videoCodec,
         audioCodec,
+        ...(mixedAudio ? { audioBackend: 'webcodecs' as const } : {}),
         renderer,
         score,
         reasons: sortStrings(reasons),
-        requires: ['declared-wasm-decoder'],
+        requires: ['declared-wasm-decoder', ...(mixedAudio ? ['AudioDecoder'] : [])],
       })
     }
   }
@@ -302,7 +306,11 @@ function supportsRequiredWasmDecoders(context: CapabilityContext): boolean {
   const videoSupported = context.media.query.video === null
     || hasWasmDeclaration(declarations, context.media.query.video.codec, 'video')
   const audioSupported = context.media.query.audio === null
-    || hasWasmDeclaration(declarations, context.media.query.audio.codec, 'audio')
+    || (context.wasmAudioBackend === 'webcodecs'
+      ? context.snapshot.webCodecsAudio && context.media.webCodecs.audio.status === 'supported'
+        && (context.webCodecsCodecs === undefined || context.webCodecsCodecs.length === 0
+          || codecWithinDecoderScope(context.webCodecsCodecs, 'audio', context.media.query.audio.codec, context.media.query.audio.numberOfChannels))
+      : hasWasmDeclaration(declarations, context.media.query.audio.codec, 'audio'))
   return declarations.length > 0 && videoSupported && audioSupported
 }
 

@@ -19,7 +19,7 @@ for (const isolated of [false, true]) {
     expect(result.startup.backendReadyMs).toBeGreaterThanOrEqual(0)
     expect(result.startup.playToFirstFrameMs).toBeGreaterThanOrEqual(0)
   })
-  test(`collects a native performance smoke (${isolated ? 'isolated' : 'non-isolated'})`, async ({ page }) => {
+  test(`collects native performance despite healthy network progress (${isolated ? 'isolated' : 'non-isolated'})`, async ({ page }) => {
     const result = await collect(page, isolated)
     expect(result).toMatchObject({ schemaVersion: 1, status: 'passed', evidenceLevel: 'playwright-automation', scenario: 'smoke', backend: 'html-video', errorCode: null })
     expect(result.environment.crossOriginIsolated).toBe(isolated)
@@ -38,6 +38,16 @@ for (const isolated of [false, true]) {
 
 async function collect(page: Page, isolated: boolean, backend = 'native'): Promise<PerformanceResult> {
   await page.goto(`/?performanceAcceptance=smoke&isolated=${String(isolated)}&backend=${backend}`, { waitUntil: 'domcontentloaded' })
+  if (backend === 'native') await page.evaluate(() => {
+    // Exercise the real SDK/video integration: data-loading notifications can arrive while media
+    // already has future frames, and must not freeze active playback accounting or show buffering.
+    setInterval(() => {
+      const video = document.querySelector('#performance-host video')
+      if (!(video instanceof HTMLVideoElement) || video.paused || video.seeking || video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) return
+      video.dispatchEvent(new Event('progress'))
+      video.dispatchEvent(new Event('stalled'))
+    }, 200)
+  })
   await page.locator('#performance-start').click({ noWaitAfter: true })
   await page.waitForFunction(() => /^(passed|failed)$/.test(document.body.dataset.status ?? ''), undefined, { timeout: 30_000 })
   const result = await page.evaluate(() => (window as typeof window & { __performanceAcceptance?: PerformanceResult }).__performanceAcceptance)

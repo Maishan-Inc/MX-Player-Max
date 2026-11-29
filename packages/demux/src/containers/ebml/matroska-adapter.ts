@@ -51,6 +51,7 @@ interface EbmlParseState {
   tracks: Map<number, EbmlTrackState>
   clusters: ClusterLocation[]
   cues: CueEntry[]
+  fullyScanned: boolean
 }
 
 interface RawTrack {
@@ -302,6 +303,25 @@ function parseDocType(data: Uint8Array, limits: DemuxLimits): string {
   return docType
 }
 
+function parseCueLocations(data: Uint8Array, limits: DemuxLimits, segmentStart: number, segmentEnd: number | null): number[] {
+  const locations: number[] = []
+  for (const entry of readMemoryElements(data, 0, data.byteLength, limits).filter((element) => element.id === EBML_IDS.SEEK)) {
+    const payload = elementPayload(data, entry)
+    const children = readMemoryElements(payload, 0, payload.byteLength, limits, 2)
+    const idElement = findElement(children, EBML_IDS.SEEK_ID)
+    const position = uintValue(payload, findElement(children, EBML_IDS.SEEK_POSITION))
+    if (idElement === undefined || position === undefined) throw new DemuxError(ErrorCodes.CONTAINER_INVALID, 'Seek entry is incomplete')
+    const idPayload = elementPayload(payload, idElement)
+    const id = parseEbmlVint(idPayload, 0, true)
+    if (id.length !== idPayload.byteLength) throw new DemuxError(ErrorCodes.CONTAINER_INVALID, 'SeekID must contain one EBML ID')
+    const offset = checkedAdd(segmentStart, position)
+    if (segmentEnd !== null && offset >= segmentEnd) throw new DemuxError(ErrorCodes.CONTAINER_INVALID, 'Seek position exceeds the Segment boundary')
+    if (id.value === EBML_IDS.CUES) locations.push(offset)
+    if (locations.length > limits.maxKeyframes) throw new DemuxError(ErrorCodes.CONTAINER_LIMIT_EXCEEDED, 'Seek reference count exceeds the configured budget')
+  }
+  return locations
+}
+
 async function findUnknownClusterEnd(
   reader: BoundedRangeReader,
   start: number,
@@ -346,6 +366,9 @@ async function parseEbmlContainer(
   let durationUnits: number | null = null
   let cues: CueEntry[] = []
   const cuePayloads: Uint8Array[] = []
+  const cueLocations = new Set<number>()
+  const readCueLocations = new Set<number>()
+  let infoSeen = false
   let offset = segment.dataStart
 
   while (segmentEnd === null || offset < segmentEnd) {
@@ -355,15 +378,24 @@ async function parseEbmlContainer(
       const info = parseInfo(await readElementPayload(reader, element), limits)
       timecodeScale = info.scale
       durationUnits = info.durationUnits
+      infoSeen = true
     } else if (element.id === EBML_IDS.TRACKS) {
       tracks = parseTracks(await readElementPayload(reader, element), limits)
     } else if (element.id === EBML_IDS.CUES) {
       cuePayloads.push(await readElementPayload(reader, element))
+      readCueLocations.add(element.headerStart)
+    } else if (element.id === EBML_IDS.SEEK_HEAD) {
+      for (const location of parseCueLocations(await readElementPayload(reader, element), limits, segment.dataStart, segmentEnd)) cueLocations.add(location)
+      if (cueLocations.size > limits.maxKeyframes) throw new DemuxError(ErrorCodes.CONTAINER_LIMIT_EXCEEDED, 'Seek reference count exceeds the configured budget')
     } else if (element.id === EBML_IDS.CLUSTER) {
       const dataEnd = element.dataEnd ?? await findUnknownClusterEnd(reader, element.dataStart, segmentEnd, limits)
       clusters.push({ offset: element.headerStart, dataStart: element.dataStart, dataEnd })
       if (dataEnd === null) break
       offset = dataEnd
+      // Large files cannot be fully indexed within the probe budget. Keep startup bounded and
+      // preserve the first two Clusters for VP9 in-band configuration; next() discovers the tail.
+      if (infoSeen && tracks.size > 0 && clusters.length >= 2
+        && (segmentEnd === null || segmentEnd - segment.dataStart > limits.maxForwardScanBytes)) break
       continue
     }
     if (element.dataEnd === null || element.dataEnd <= offset) {
@@ -372,6 +404,12 @@ async function parseEbmlContainer(
     offset = element.dataEnd
   }
   if (tracks.size === 0) throw new DemuxError(ErrorCodes.CONTAINER_INVALID, 'Container has no supported media tracks')
+  for (const location of cueLocations) {
+    if (readCueLocations.has(location)) continue
+    const element = await readStreamElement(reader, location, segmentEnd, limits)
+    if (element.id !== EBML_IDS.CUES) throw new DemuxError(ErrorCodes.CONTAINER_INVALID, 'SeekHead Cues reference points to a different element')
+    cuePayloads.push(await readElementPayload(reader, element))
+  }
   await refineVp9Codecs({ reader, limits, segmentEnd, timecodeScale, tracks }, clusters)
   cues = cuePayloads.flatMap((payload) => parseCues(payload, limits, timecodeScale, segment.dataStart, segmentEnd))
   if (cues.length > limits.maxKeyframes) {
@@ -410,7 +448,23 @@ async function parseEbmlContainer(
     tracks,
     clusters,
     cues,
+    fullyScanned: segmentEnd !== null && offset >= segmentEnd,
   }
+}
+
+async function locateNextCluster(state: EbmlParseState, start: number): Promise<ClusterLocation | null> {
+  let offset = start
+  while (state.segmentEnd === null || offset < state.segmentEnd) {
+    if (offset - start > state.limits.maxForwardScanBytes) throw new DemuxError(ErrorCodes.CONTAINER_LIMIT_EXCEEDED, 'Cluster discovery exceeded its forward scan budget')
+    const element = await readStreamElement(state.reader, offset, state.segmentEnd, state.limits)
+    if (element.id === EBML_IDS.CLUSTER) {
+      const dataEnd = element.dataEnd ?? await findUnknownClusterEnd(state.reader, element.dataStart, state.segmentEnd, state.limits)
+      return { offset, dataStart: element.dataStart, dataEnd }
+    }
+    if (element.dataEnd === null || element.dataEnd <= offset) throw new DemuxError(ErrorCodes.CONTAINER_INVALID, 'Top-level EBML element cannot be skipped safely')
+    offset = element.dataEnd
+  }
+  return null
 }
 
 interface BlockRecord {
@@ -582,6 +636,8 @@ class EbmlDemuxer implements Demuxer {
   readonly #statePromise: Promise<EbmlParseState>
   #clusterIndex = 0
   #closed = false
+  #streamOffset: number | null = null
+  #streamEnded = false
 
   constructor(statePromise: Promise<EbmlParseState>) {
     this.#statePromise = statePromise
@@ -595,6 +651,19 @@ class EbmlDemuxer implements Demuxer {
   async next(): Promise<DemuxPacket[]> {
     this.#assertOpen()
     const state = await this.#statePromise
+    if (!state.fullyScanned) {
+      if (this.#streamEnded) return []
+      let offset = this.#streamOffset ?? state.clusters[0]?.offset ?? state.segmentDataStart
+      for (;;) {
+        const cluster = await locateNextCluster(state, offset)
+        if (cluster === null) { this.#streamEnded = true; return [] }
+        if (cluster.dataEnd === null) throw new DemuxError(ErrorCodes.CONTAINER_LIMIT_EXCEEDED, 'Cannot bound the final Cluster')
+        this.#streamOffset = cluster.dataEnd
+        const packets = await readClusterPackets(state, cluster)
+        if (packets.length > 0) return packets
+        offset = cluster.dataEnd
+      }
+    }
     while (this.#clusterIndex < state.clusters.length) {
       const cluster = state.clusters[this.#clusterIndex]
       this.#clusterIndex += 1
@@ -615,6 +684,13 @@ class EbmlDemuxer implements Demuxer {
       targetOffset = cue.clusterOffset
     }
     if (targetOffset !== null) {
+      if (!state.fullyScanned) {
+        const element = await readStreamElement(state.reader, targetOffset, state.segmentEnd, state.limits)
+        if (element.id !== EBML_IDS.CLUSTER) throw new DemuxError(ErrorCodes.CONTAINER_INVALID, 'Cue does not point to a Cluster')
+        this.#streamOffset = targetOffset
+        this.#streamEnded = false
+        return
+      }
       let index = state.clusters.findIndex((cluster) => cluster.offset === targetOffset)
       if (index < 0) {
         const element = await readStreamElement(state.reader, targetOffset, state.segmentEnd, state.limits)
@@ -629,6 +705,24 @@ class EbmlDemuxer implements Demuxer {
 
     let selected = 0
     const scanStart = state.clusters[0]?.offset ?? state.segmentDataStart
+    if (!state.fullyScanned) {
+      let offset = scanStart
+      let selectedOffset = scanStart
+      while (state.segmentEnd === null || offset < state.segmentEnd) {
+        if (offset - scanStart > state.limits.maxForwardScanBytes) throw new DemuxError(ErrorCodes.CONTAINER_LIMIT_EXCEEDED, 'Forward seek scan exceeded its byte budget')
+        const cluster = await locateNextCluster(state, offset)
+        if (cluster === null) break
+        if (cluster.offset - scanStart > state.limits.maxForwardScanBytes) throw new DemuxError(ErrorCodes.CONTAINER_LIMIT_EXCEEDED, 'Forward seek scan exceeded its byte budget')
+        const keyframe = (await readClusterPackets(state, cluster)).find((packet) => packet.kind === 'video' && packet.keyframe)
+        if (keyframe !== undefined && keyframe.timestamp > time) break
+        if (keyframe !== undefined) selectedOffset = cluster.offset
+        if (cluster.dataEnd === null) throw new DemuxError(ErrorCodes.CONTAINER_LIMIT_EXCEEDED, 'Cannot bound a forward-seek Cluster')
+        offset = cluster.dataEnd
+      }
+      this.#streamOffset = selectedOffset
+      this.#streamEnded = false
+      return
+    }
     for (let index = 0; index < state.clusters.length; index += 1) {
       const cluster = state.clusters[index]
       if (cluster === undefined) continue

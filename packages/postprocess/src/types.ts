@@ -1,4 +1,4 @@
-import type { GpuVideoFrame, Micros } from '@mx-player-max/types'
+import type { AiGpuResourceStats, AiSceneCutDiagnostics, GpuVideoFrame, Micros } from '@mx-player-max/types'
 
 /**
  * A single frame flowing through the post-processing pipeline.
@@ -12,6 +12,8 @@ export type PipelineFrame =
       readonly location: 'cpu'
       readonly frame: VideoFrame
       readonly timestamp: Micros
+      /** Optional submitted work; normal frameAt returns only after it settles. */
+      readonly completion?: Promise<void>
     }
   | {
       readonly location: 'gpu'
@@ -19,6 +21,8 @@ export type PipelineFrame =
       readonly width: GpuVideoFrame['width']
       readonly height: GpuVideoFrame['height']
       readonly timestamp: Micros
+      /** Wait before presenting or returning an owned texture to its pool. */
+      readonly completion?: Promise<void>
       /** Return the texture to the pool. Must be called exactly once. */
       readonly release: () => void
     }
@@ -39,6 +43,11 @@ export interface FrameSource {
    * has ended; `null` without EOS means the queue is still buffering.
    */
   frameAt(t: Micros, epoch: number): Promise<PipelineFrame | null>
+  /**
+   * Optional bounded submission path. GPU handles may arrive before completion;
+   * the consumer owns their completion wait, epoch check and eventual release.
+   */
+  submitFrameAt?(t: Micros, epoch: number): Promise<PipelineFrame | null>
 
   /** Minimum number of frames the source needs buffered ahead of time. */
   readonly lookaheadFrames: number
@@ -55,10 +64,16 @@ export interface FrameSource {
  */
 export interface SpatialStage {
   readonly id: string
+  /** Invalidate asynchronous spatial work when seek/reset changes the epoch. */
+  reset?(epoch: number): void
+  readonly resourceBytes?: number
+  readonly resourceStats?: AiGpuResourceStats
   /** Compute output dimensions for the given input size. */
   outputSize(width: number, height: number): { width: number; height: number }
   /** Process a single frame. Must check epoch before touching the renderer. */
   process(input: PipelineFrame, epoch: number): Promise<PipelineFrame>
+  /** Optional submission hook; a completion promise gates presentation and release. */
+  processQueued?(input: PipelineFrame, epoch: number): Promise<PipelineFrame>
   close(): void
 }
 
@@ -71,13 +86,32 @@ export interface SpatialStage {
  */
 export interface TemporalStage {
   readonly id: string
+  readonly sceneCutDiagnostics?: AiSceneCutDiagnostics | undefined
+  /** Invalidate asynchronous temporal work when seek/reset changes the epoch. */
+  reset?(epoch: number): void
+  readonly resourceBytes?: number
+  readonly resourceStats?: AiGpuResourceStats
   /** Number of decoded frames required ahead of the current clock time. */
   readonly lookaheadFrames?: number
+  /**
+   * Optional bounded pair preparation on endpoint slots. Consume borrowed inputs
+   * synchronously; asynchronous work must retain its own resources and honor epoch.
+   * Preparation must not synthesize or count a generated output.
+   */
+  preparePair?(a: PipelineFrame, b: PipelineFrame, epoch: number): void
   /**
    * @param phase 0 → frame A, 1 → frame B, 0.5 → midpoint.
    *        Arbitrary timesteps are supported (RIFE).
    */
   synthesize(a: PipelineFrame, b: PipelineFrame, phase: number, epoch: number): Promise<PipelineFrame>
+  /** Optional submission hook; preserves the complete model and playback protection. */
+  synthesizeQueued?(a: PipelineFrame, b: PipelineFrame, phase: number, epoch: number): Promise<PipelineFrame>
+  /**
+   * Optional full-model path for calibration and recovery probes. Playback
+   * protection must not substitute a held endpoint for non-endpoint model work.
+   * Plugins without playback shortcuts can use the normal synthesize fallback.
+   */
+  synthesizeForCalibration?(a: PipelineFrame, b: PipelineFrame, phase: number, epoch: number): Promise<PipelineFrame>
   close(): void
 }
 

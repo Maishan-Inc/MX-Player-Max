@@ -103,6 +103,9 @@ importers:
       '@mx-player-max/decoder-wasm':
         specifier: workspace:*
         version: link:../decoder-wasm
+      '@mx-player-max/decoder-wasm-dav1d':
+        specifier: workspace:*
+        version: link:../decoder-wasm-dav1d
       '@mx-player-max/decoder-wasm-vpx':
         specifier: workspace:*
         version: link:../decoder-wasm-vpx
@@ -139,6 +142,22 @@ importers:
       '@mx-player-max/types':
         specifier: workspace:*
         version: link:../types
+
+  packages/decoder-wasm-dav1d:
+    dependencies:
+      '@mx-player-max/decoder-wasm':
+        specifier: workspace:*
+        version: link:../decoder-wasm
+      '@mx-player-max/decoder-worker':
+        specifier: workspace:*
+        version: link:../decoder-worker
+      '@mx-player-max/types':
+        specifier: workspace:*
+        version: link:../types
+    devDependencies:
+      '@mx-player-max/demux':
+        specifier: workspace:*
+        version: link:../demux
 
   packages/decoder-wasm-vpx:
     dependencies:

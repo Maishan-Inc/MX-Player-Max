@@ -21,6 +21,24 @@ function renderer() {
 }
 
 describe('CustomRenderLoop', () => {
+  it('releases an unconsumed prefetch on pause and can resume without a second observer', async()=>{
+    const callbacks:Array<(time:number)=>void>=[], output=renderer()
+    let resolveRead!: (frame:DecodedVideoFrame)=>void
+    const read=vi.fn().mockResolvedValueOnce(value(0)).mockImplementationOnce(()=>new Promise<DecodedVideoFrame>(resolve=>{resolveRead=resolve})).mockResolvedValue(null)
+    const loop=new CustomRenderLoop({readVideoFrame:read,getClock:()=>clock(0),renderer:output,isActive:()=>true,prefetch:true,keepAliveWhenEmpty:true,requestAnimationFrame:callback=>{callbacks.push(callback);return callbacks.length},cancelAnimationFrame:vi.fn()})
+    loop.start();callbacks.shift()?.(0)
+    await Promise.resolve();await Promise.resolve();await Promise.resolve()
+    expect(read).toHaveBeenCalledTimes(2)
+    loop.pause()
+    const pending=value(10_000)
+    resolveRead(pending)
+    await loop.settlePending()
+    expect(pending.frame.close).toHaveBeenCalledOnce()
+    loop.start();callbacks.at(-1)?.(16)
+    await Promise.resolve();await Promise.resolve();await Promise.resolve()
+    expect(output.render).toHaveBeenCalledOnce()
+    loop.close()
+  })
   it('reports signed submission drift only for presented frames in the active epoch', async () => {
     const callbacks: Array<(time: number) => void> = []
     const onPresented = vi.fn()
@@ -37,7 +55,7 @@ describe('CustomRenderLoop', () => {
       callbacks.shift()?.(index * 16)
       await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
     }
-    expect(onPresented).toHaveBeenCalledExactlyOnceWith({ epoch: 2, timestamp: 10_000, mediaTime: 12_000, driftMicros: -2_000, clockSource: 'audio-context' })
+    expect(onPresented).toHaveBeenCalledExactlyOnceWith({ epoch: 2, timestamp: 10_000, mediaTime: 12_000, driftMicros: -2_000, clockSource: 'audio-context' }, false)
     loop.close()
   })
 

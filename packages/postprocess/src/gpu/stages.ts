@@ -1,11 +1,14 @@
-import type { Micros } from '@mx-player-max/types'
 import type { MxaiModel } from '../assets/mxai'
+import type { AiGpuResourceStats, AiSceneCutDiagnostics, AiSceneCutProtection } from '@mx-player-max/types'
 import type { PipelineFrame, SpatialStage, TemporalStage } from '../types'
-import { TexturePool, type PooledTexture } from './texture-pool'
 import { createRifeGraph, createRt4kSrGraph, graphTensorNames, uploadTensorStore, type GpuModelGraph, type GpuNodeGraph, type GpuTensorStore } from './graph'
 import { RifeGraphExecutor } from './rife'
 import { Rt4kSrGraphExecutor } from './rt4ksr'
-import { UPSCALE_X2_WGSL } from './wgsl'
+import { compileRt4kSrModel } from './deploy'
+import { VideoFrameUploads } from './uploads'
+import { GpuSceneCutDetector } from './scene-cut'
+import { SceneCutProtectedStage } from '../scene-cut'
+import { PlanarSceneCutDetector, canSamplePlanarFrame } from '../scene-planar'
 
 export interface WebGpuStageOptions {
   readonly device: GPUDevice
@@ -17,230 +20,173 @@ export interface WebGpuStageOptions {
   readonly onEpochStale?: () => void
 }
 
-/**
- * Practical-RIFE 4.25 frame interpolation.
- *
- * The stage owns the tensor store and the graph executor and does nothing else:
- * IFNet's semantics live in {@link createRifeGraph} and {@link RifeGraphExecutor}.
- * A model is mandatory — there is no model-free approximation, because a bilinear
- * cross-fade is not interpolation and shipping one as "AI" would be a lie.
- */
+export interface WebGpuInterpolationStageOptions extends WebGpuStageOptions {
+  readonly sceneCutProtection?: AiSceneCutProtection
+  readonly sceneCutDetection?: 'gpu' | 'planar-preferred'
+  /** Disable only equivalent encoder reuse; the complete model stays active. */
+  readonly cacheSourceFeatures?: boolean
+}
+
+/** Practical-RIFE 4.25. No model-free interpolation approximation. */
 export class WebGpuInterpolationStage implements TemporalStage {
   readonly id = 'rife-v4.25'
-  /** IFNet synthesises between two decoded frames, so the queue needs one extra. */
   readonly lookaheadFrames = 1
   readonly graph: GpuNodeGraph
-  readonly #device: GPUDevice
-  readonly #queue: GPUQueue
   readonly #tensorStore: GpuTensorStore
   readonly #executor: RifeGraphExecutor
+  readonly #uploads: VideoFrameUploads
+  #sceneDetector: GpuSceneCutDetector | null = null
+  #protectedStage: SceneCutProtectedStage | null = null
+  #planarDetector: PlanarSceneCutDetector | null = null
+  #epoch = -1
   #closed = false
-  #epoch = 0
-
-  constructor(options: WebGpuStageOptions) {
+  get sceneCutDiagnostics(): AiSceneCutDiagnostics | undefined { return this.#protectedStage?.sceneCutDiagnostics }
+  get resourceBytes(): number { return this.#executor.resourceBytes + this.#uploads.resourceBytes + tensorBytes(this.#tensorStore) + (this.#sceneDetector?.resourceBytes ?? 0) }
+  get resourceStats(): AiGpuResourceStats { return { ...this.#executor.resourceStats,weightsBytes:this.#executor.resourceStats.weightsBytes+tensorBytes(this.#tensorStore),uploadsBytes:this.#uploads.resourceBytes,parametersBytes:this.#executor.resourceStats.parametersBytes+(this.#sceneDetector?.resourceBytes??0) } }
+  constructor(options: WebGpuInterpolationStageOptions) {
     const model = options.model
     if (!model) throw new Error('The RIFE interpolation stage requires a verified MXAI model')
-    this.#device = options.device
-    this.#queue = options.queue ?? options.device.queue
+    if (options.sceneCutProtection !== undefined && options.sceneCutProtection !== 'off' && options.sceneCutProtection !== 'conservative') throw new Error('Invalid scene-cut protection mode')
+    if (options.sceneCutDetection !== undefined && options.sceneCutDetection !== 'gpu' && options.sceneCutDetection !== 'planar-preferred') throw new Error('Invalid scene-cut detection mode')
     this.graph = createRifeGraph(model)
+    this.#uploads = new VideoFrameUploads(options.device, options.queue)
     this.#tensorStore = uploadTensorStore(options.device, model, new Set(this.graph.tensorNames), this.graph.derivedTensors)
     try {
-      this.#executor = RifeGraphExecutor.create({
-        device: options.device,
-        queue: this.#queue,
-        model,
-        tensorStore: this.#tensorStore,
-        graph: this.graph,
-        ...(options.texturePoolCapacity === undefined ? {} : { texturePoolCapacity: options.texturePoolCapacity }),
-      })
+      this.#executor = RifeGraphExecutor.create({ device: options.device, queue: options.queue ?? options.device.queue, model, tensorStore: this.#tensorStore, graph: this.graph, ...(options.texturePoolCapacity === undefined ? {} : { texturePoolCapacity: options.texturePoolCapacity }), ...(options.cacheSourceFeatures === undefined ? {} : { cacheSourceFeatures: options.cacheSourceFeatures }) })
+    } catch (error) { this.#uploads.close(); this.#tensorStore.close(); throw error }
+    try {
+      if (options.sceneCutProtection !== 'off') {
+        const detector = new GpuSceneCutDetector(options.device, options.queue)
+        this.#sceneDetector = detector
+        const planar = options.sceneCutDetection !== 'gpu' ? new PlanarSceneCutDetector() : null
+        this.#planarDetector = planar
+        let usedPlanar = false, usedGpu = false, planarFailed = false, planarFallbacks = 0
+        this.#protectedStage = new SceneCutProtectedStage({ id: this.id, lookaheadFrames: this.lookaheadFrames,
+          synthesize: (a, b, phase, epoch) => this.#synthesizeModel(a, b, phase, epoch, true), close: () => {},
+        }, { detect: async (a, b, epoch) => {
+            if (planar && !planarFailed && a.location === 'cpu' && b.location === 'cpu' && canSamplePlanarFrame(a.frame) && canSamplePlanarFrame(b.frame)) {
+              try { const result = await planar.detect(a, b, epoch);usedPlanar = true;return result.cut }
+              catch (error) {
+                if (this.#closed || epoch !== this.#epoch) throw error
+                planarFailed = true;planarFallbacks++
+              }
+            }
+            const result = await detector.detect(this.#uploads.get(a, epoch), this.#uploads.get(b, epoch), epoch)
+            usedGpu = true;return result.cut
+          },
+          get samplingBackend() { return usedPlanar && usedGpu ? 'mixed' : usedPlanar ? 'planar' : 'gpu' },
+          get cpuReadbackBytes() { return planar?.cpuBufferBytes ?? 0 },
+          get planarFallbacks() { return planarFallbacks },
+          reset: epoch => { detector.reset(epoch);planar?.reset(epoch) }, close: () => { detector.close();planar?.close() },
+        })
+      }
+    } catch (error) { this.#sceneDetector?.close(); this.#planarDetector?.close(); this.#executor.close(); this.#uploads.close(); this.#tensorStore.close(); throw error }
+  }
+  async synthesize(a: PipelineFrame, b: PipelineFrame, phase: number, epoch: number): Promise<PipelineFrame> {
+    const frame = await this.#synthesize(a, b, phase, epoch, false)
+    try {
+      await frame.completion
+      if (this.#closed || epoch !== this.#epoch) throw new Error('RIFE synthesis belongs to a closed stage or old epoch')
+      return frame
     } catch (cause) {
-      this.#tensorStore.close()
+      if (frame !== a && frame !== b) releaseUnreturnedOutput(frame)
       throw cause
     }
   }
-
-  async synthesize(a: PipelineFrame, b: PipelineFrame, phase: number, epoch: number): Promise<PipelineFrame> {
+  synthesizeQueued(a: PipelineFrame, b: PipelineFrame, phase: number, epoch: number): Promise<PipelineFrame> {
+    return this.#synthesize(a, b, phase, epoch, false)
+  }
+  synthesizeForCalibration(a: PipelineFrame, b: PipelineFrame, phase: number, epoch: number): Promise<PipelineFrame> {
+    return this.#synthesize(a, b, phase, epoch, true)
+  }
+  preparePair(a: PipelineFrame, b: PipelineFrame, epoch: number): void {
+    if (this.#closed) throw new Error('RIFE stage is closed')
+    if (!Number.isSafeInteger(epoch) || epoch < 0 || epoch < this.#epoch) throw new Error('Invalid RIFE preparation epoch')
+    if (epoch > this.#epoch) this.reset(epoch)
+    this.#protectedStage?.preparePair(a, b, epoch)
+  }
+  async #synthesize(a: PipelineFrame, b: PipelineFrame, phase: number, epoch: number, calibration: boolean): Promise<PipelineFrame> {
     if (this.#closed) throw new Error('RIFE stage is closed')
     if (!Number.isFinite(phase) || phase < 0 || phase > 1) throw new Error('Interpolation phase must be in [0, 1]')
+    if (!Number.isSafeInteger(epoch) || epoch < 0 || epoch < this.#epoch) throw new Error('RIFE synthesis belongs to an invalid or old epoch')
+    if (epoch > this.#epoch) this.reset(epoch)
+    if (phase === 0) return a
+    if (phase === 1) return b
+    return this.#protectedStage && !calibration ? this.#protectedStage.synthesize(a, b, phase, epoch) : this.#synthesizeModel(a, b, phase, epoch, !calibration)
+  }
+  reset(epoch: number): void {
+    if (!Number.isSafeInteger(epoch) || epoch < 0 || epoch < this.#epoch) throw new Error('Invalid RIFE reset epoch')
     this.#epoch = epoch
-    const inputA = await ensureGpuTexture(this.#device, this.#queue, a)
-    const inputB = await ensureGpuTexture(this.#device, this.#queue, b)
-    try {
-      if (inputA.width !== inputB.width || inputA.height !== inputB.height) throw new Error('RIFE requires both frames at the same resolution')
-      const result = await this.#executor.process({
-        source0: inputA.texture,
-        source1: inputB.texture,
-        width: inputA.width,
-        height: inputA.height,
-        timestep: phase,
-        timestamp: a.timestamp + Math.round((b.timestamp - a.timestamp) * phase),
-      })
-      if (epoch !== this.#epoch) {
-        if (result.frame.location === 'gpu') result.frame.release()
-        throw new Error('Stale interpolation epoch')
-      }
-      return result.frame
-    } finally {
-      releaseTemporary(inputA, a)
-      releaseTemporary(inputB, b)
-    }
+    this.#executor.resetFeatureCache(epoch)
+    this.#protectedStage?.reset(epoch)
   }
-
-  close(): void {
-    if (this.#closed) return
-    this.#closed = true
-    this.#executor.close()
-    this.#tensorStore.close()
+  async #synthesizeModel(a: PipelineFrame, b: PipelineFrame, phase: number, epoch: number, queued: boolean): Promise<PipelineFrame> {
+    if (this.#closed || epoch !== this.#epoch) throw new Error('RIFE synthesis belongs to an old epoch')
+    const inputA = this.#uploads.get(a, epoch), inputB = this.#uploads.get(b, epoch)
+    if (inputA.width !== inputB.width || inputA.height !== inputB.height) throw new Error('RIFE requires both frames at the same resolution')
+    const request = { source0: inputA.texture, source1: inputB.texture, width: inputA.width, height: inputA.height, timestep: phase, timestamp: a.timestamp + Math.round((b.timestamp - a.timestamp) * phase),
+      ...(queued && a.location === 'cpu' && b.location === 'cpu' ? { sourceFrames: [a.frame, b.frame] as const, epoch } : {}) }
+    const result = await (queued ? this.#executor.processQueued(request) : this.#executor.process(request))
+    if (this.#closed || epoch !== this.#epoch) { releaseUnreturnedOutput(result.frame); throw new Error('RIFE synthesis belongs to a closed stage or old epoch') }
+    return result.frame
   }
+  close(): void { if (this.#closed) return; this.#closed = true; this.#protectedStage?.close(); this.#executor.close(); this.#tensorStore.close(); this.#uploads.close() }
 }
 
+/** RT4KSR x2, using the verified model and its folded deployment graph. */
 export class WebGpuSuperResolutionStage implements SpatialStage {
   readonly id: string
-  readonly #device: GPUDevice
-  readonly #queue: GPUQueue
-  readonly #pool: TexturePool
-  readonly #pipeline: GPUComputePipeline
-  readonly #layout: GPUBindGroupLayout
-  readonly #params: GPUBuffer
-  readonly #modelWeights: GPUBuffer
-  readonly #tensorStore: GpuTensorStore | null
-  readonly #graphExecutor: Rt4kSrGraphExecutor | null
-  readonly graph: GpuModelGraph | null
+  readonly graph: GpuModelGraph
+  readonly #tensorStore: GpuTensorStore
+  readonly #executor: Rt4kSrGraphExecutor
+  readonly #uploads: VideoFrameUploads
+  #epoch = -1
   #closed = false
-  #epoch = 0
-
+  get resourceBytes(): number { return this.#executor.resourceBytes + this.#uploads.resourceBytes + tensorBytes(this.#tensorStore) }
+  get resourceStats(): AiGpuResourceStats { return { ...this.#executor.resourceStats,weightsBytes:this.#executor.resourceStats.weightsBytes+tensorBytes(this.#tensorStore),uploadsBytes:this.#uploads.resourceBytes } }
   constructor(options: WebGpuStageOptions & { readonly id?: string }) {
+    if (!options.model) throw new Error('The RT4KSR super-resolution stage requires a verified MXAI model')
     this.id = options.id ?? 'rt4ksr-x2'
-    this.#device = options.device
-    this.#queue = options.queue ?? options.device.queue
-    this.#pool = new TexturePool({ device: options.device, capacity: options.texturePoolCapacity ?? 4 })
-    this.graph = options.model ? createRt4kSrGraph(options.model) : null
-    this.#tensorStore = options.model ? uploadTensorStore(options.device, options.model, this.graph ? graphTensorNames(this.graph) : undefined) : null
-    this.#graphExecutor = options.model && this.#tensorStore ? Rt4kSrGraphExecutor.create({ device: options.device, queue: this.#queue, model: options.model, tensorStore: this.#tensorStore }) : null
-    this.#modelWeights = createModelBindingBuffer(options.device, this.#tensorStore, 'module.upsample.0.weight')
-    const module = options.device.createShaderModule({ code: UPSCALE_X2_WGSL })
-    this.#layout = options.device.createBindGroupLayout({ entries: [
-      { binding: 0, visibility: shaderComputeStage(), texture: { sampleType: 'float' } },
-      { binding: 1, visibility: shaderComputeStage(), storageTexture: { access: 'write-only', format: 'rgba8unorm' } },
-      { binding: 2, visibility: shaderComputeStage(), buffer: { type: 'uniform' } },
-      { binding: 3, visibility: shaderComputeStage(), buffer: { type: 'read-only-storage' } },
-    ] })
-    this.#pipeline = options.device.createComputePipeline({ layout: options.device.createPipelineLayout({ bindGroupLayouts: [this.#layout] }), compute: { module, entryPoint: 'main' } })
-    this.#params = options.device.createBuffer({ size: 16, usage: uniformBufferUsage() })
+    const model = compileRt4kSrModel(options.model)
+    this.graph = createRt4kSrGraph(model)
+    this.#uploads = new VideoFrameUploads(options.device, options.queue)
+    this.#tensorStore = uploadTensorStore(options.device, model, graphTensorNames(this.graph))
+    try {
+      this.#executor = Rt4kSrGraphExecutor.create({ device: options.device, queue: options.queue ?? options.device.queue, model, tensorStore: this.#tensorStore })
+    } catch (error) { this.#uploads.close(); this.#tensorStore.close(); throw error }
   }
-
   outputSize(width: number, height: number): { width: number; height: number } {
     if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0 || width > 8192 || height > 8192) throw new Error('Invalid super-resolution input size')
     return { width: width * 2, height: height * 2 }
   }
-
-  async process(input: PipelineFrame, epoch: number): Promise<PipelineFrame> {
+  process(input: PipelineFrame, epoch: number): Promise<PipelineFrame> {
+    return this.#process(input, epoch, false)
+  }
+  processQueued(input: PipelineFrame, epoch: number): Promise<PipelineFrame> {
+    return this.#process(input, epoch, true)
+  }
+  async #process(input: PipelineFrame, epoch: number, queued: boolean): Promise<PipelineFrame> {
     if (this.#closed) throw new Error('Super-resolution stage is closed')
+    if (!Number.isSafeInteger(epoch) || epoch < 0 || epoch < this.#epoch) throw new Error('Super-resolution belongs to an invalid or old epoch')
+    if (epoch > this.#epoch) this.reset(epoch)
+    const source = this.#uploads.get(input, epoch)
+    this.outputSize(source.width, source.height)
+    const result = await (queued ? this.#executor.processQueued(source.texture, source.width, source.height, epoch, input.timestamp)
+      : this.#executor.process(source.texture, source.width, source.height, epoch, input.timestamp))
+    if (this.#closed || epoch !== this.#epoch) { releaseUnreturnedOutput(result); throw new Error('Super-resolution belongs to a closed stage or old epoch') }
+    return result
+  }
+  reset(epoch: number): void {
+    if (!Number.isSafeInteger(epoch) || epoch < 0 || epoch < this.#epoch) throw new Error('Invalid super-resolution reset epoch')
     this.#epoch = epoch
-    const source = await ensureGpuTexture(this.#device, this.#queue, input)
-    if (this.#graphExecutor) {
-      try {
-        if (epoch !== this.#epoch) throw new Error('Stale super-resolution epoch')
-        const result = await this.#graphExecutor.process(source.texture, source.width, source.height, epoch, input.timestamp)
-        if (epoch !== this.#epoch) {
-          if (result.location === 'gpu') result.release()
-          throw new Error('Stale super-resolution epoch')
-        }
-        return result
-      } finally {
-        releaseTemporary(source, input)
-      }
-    }
-    const size = this.outputSize(source.width, source.height)
-    const output = this.#pool.acquire(size.width, size.height)
-    try {
-      this.#queue.writeBuffer(this.#params, 0, new Uint32Array([source.width, source.height, size.width, size.height]))
-      const bindGroup = this.#device.createBindGroup({ layout: this.#layout, entries: [
-        { binding: 0, resource: source.texture.createView() },
-        { binding: 1, resource: output.texture.createView() },
-        { binding: 2, resource: { buffer: this.#params } },
-        { binding: 3, resource: { buffer: this.#modelWeights } },
-      ] })
-      const encoder = this.#device.createCommandEncoder()
-      const pass = encoder.beginComputePass()
-      pass.setPipeline(this.#pipeline)
-      pass.setBindGroup(0, bindGroup)
-      pass.dispatchWorkgroups(Math.ceil(size.width / 8), Math.ceil(size.height / 8))
-      pass.end()
-      this.#queue.submit([encoder.finish()])
-      await this.#queue.onSubmittedWorkDone()
-      if (epoch !== this.#epoch) throw new Error('Stale super-resolution epoch')
-      return gpuFrame(output, input.timestamp)
-    } catch (error) {
-      output.release()
-      throw error
-    } finally {
-      releaseTemporary(source, input)
-    }
   }
-
-  close(): void {
-    if (this.#closed) return
-    this.#closed = true
-    try { this.#params.destroy() } catch { /* best effort */ }
-    try { this.#modelWeights.destroy() } catch { /* best effort */ }
-    this.#graphExecutor?.close()
-    this.#tensorStore?.close()
-    this.#pool.close()
-  }
+  close(): void { if (this.#closed) return; this.#closed = true; this.#executor.close(); this.#tensorStore.close(); this.#uploads.close() }
 }
+function tensorBytes(store: GpuTensorStore): number { return [...store.tensors.values()].reduce((sum, tensor) => sum + tensor.buffer.size, 0) }
 
-interface GpuSource { texture: GPUTexture; width: number; height: number; owned: boolean; release?: () => void }
-
-async function ensureGpuTexture(device: GPUDevice, queue: GPUQueue, frame: PipelineFrame): Promise<GpuSource> {
-  if (frame.location === 'gpu') return { texture: frame.texture, width: frame.width, height: frame.height, owned: false }
-  const width = frame.frame.displayWidth || frame.frame.codedWidth
-  const height = frame.frame.displayHeight || frame.frame.codedHeight
-  const texture = device.createTexture({ size: { width, height }, format: 'rgba8unorm', usage: runtimeTextureUsage() })
-  // Queue operations run in issue order, so the copy is complete before the
-  // compute submission that samples this texture. No fence is needed here.
-  queue.copyExternalImageToTexture({ source: frame.frame }, { texture }, { width, height })
-  return { texture, width, height, owned: true }
-}
-
-function releaseTemporary(source: GpuSource, input: PipelineFrame): void {
-  if (source.owned) {
-    try { source.texture.destroy() } catch { /* best effort */ }
-  }
-}
-
-function gpuFrame(output: PooledTexture, timestamp: Micros): PipelineFrame {
-  return { location: 'gpu', texture: output.texture, width: output.width, height: output.height, timestamp, release: output.release }
-}
-
-function shaderComputeStage(): GPUShaderStageFlags {
-  return (globalThis as typeof globalThis & { GPUShaderStage?: { COMPUTE?: number } }).GPUShaderStage?.COMPUTE ?? 4
-}
-
-function uniformBufferUsage(): GPUBufferUsageFlags {
-  const usage = (globalThis as typeof globalThis & { GPUBufferUsage?: Record<string, number> }).GPUBufferUsage
-  return (usage?.UNIFORM ?? 0x40) | (usage?.COPY_DST ?? 0x08)
-}
-
-function runtimeTextureUsage(): GPUTextureUsageFlags {
-  const usage = (globalThis as typeof globalThis & { GPUTextureUsage?: Record<string, number> }).GPUTextureUsage
-  // `copyExternalImageToTexture` validates that the destination carries both
-  // COPY_DST and RENDER_ATTACHMENT, so an upload target needs all four flags.
-  if (usage) return (usage.TEXTURE_BINDING ?? 0) | (usage.STORAGE_BINDING ?? 0) | (usage.COPY_DST ?? 0) | (usage.RENDER_ATTACHMENT ?? 0)
-  return 0x04 | 0x08 | 0x02 | 0x10
-}
-
-function createModelBindingBuffer(device: GPUDevice, store: GpuTensorStore | null, preferredName: string): GPUBuffer {
-  const tensor = store?.tensors.get(preferredName) ?? store?.tensors.values().next().value
-  if (tensor) return tensor.buffer
-  const usage = uniformBufferUsage()
-  const buffer = device.createBuffer({ size: 4, usage: usage | storageBufferUsage() })
-  const zero = new Float32Array([0])
-  device.queue.writeBuffer(buffer, 0, zero)
-  return buffer
-}
-
-function storageBufferUsage(): GPUBufferUsageFlags {
-  const usage = (globalThis as typeof globalThis & { GPUBufferUsage?: Record<string, number> }).GPUBufferUsage
-  return usage?.STORAGE ?? 0x80
+function releaseUnreturnedOutput(frame: PipelineFrame): void {
+  if (frame.location !== 'gpu') return
+  const release = (): void => { try { frame.release() } catch { /* best effort during cleanup */ } }
+  if (frame.completion) void frame.completion.then(release, release)
+  else release()
 }

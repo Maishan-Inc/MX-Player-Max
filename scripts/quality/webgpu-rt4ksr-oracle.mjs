@@ -48,6 +48,7 @@ const report = await withWebGpuPage(async (page) => page.evaluate(async ({ input
   const { createRt4kSrGraph, uploadTensorStore } = await import('/postprocess/gpu/graph')
   const { Rt4kSrGraphExecutor } = await import('/postprocess/gpu/rt4ksr')
   const { PACKED_PIXEL_UNSHUFFLE_WGSL } = await import('/postprocess/gpu/wgsl')
+  const { compileRt4kSrModel } = await import('/postprocess/gpu/deploy')
   const results = {}
 
   /** NCHW accessor over a flattened reference tensor. */
@@ -75,9 +76,10 @@ const report = await withWebGpuPage(async (page) => page.evaluate(async ({ input
   }
 
   // End-to-end: the shipped executor, from an 8-bit frame to the 2x output.
-  {
+  for (const deploy of [false, true]) {
     const bytes = new Uint8Array(await (await fetch('/weights/rt4ksr/rt4ksr_x2.mxai')).arrayBuffer())
-    const model = parseMxai(bytes)
+    const original = parseMxai(bytes)
+    const model = deploy ? compileRt4kSrModel(original) : original
     const store = uploadTensorStore(device, model)
     const graph = createRt4kSrGraph(model)
     const executor = Rt4kSrGraphExecutor.create({ device, model, tensorStore: store })
@@ -122,7 +124,7 @@ const report = await withWebGpuPage(async (page) => page.evaluate(async ({ input
     }
     executor.close()
     store.close()
-    results.fullGraph = {
+    results[deploy ? 'deployGraph' : 'fullGraph'] = {
       pass: !thrown && !validation && produced !== null && worst < 0.02,
       error: thrown ?? validation?.message.split('\n')[0] ?? null,
       detail: `${graph.layers.length} layers, max |delta| = ${worst.toExponential(2)} over ${output.channels}x${output.height}x${output.width}, ${clamped} reference samples outside [0,1]`,

@@ -15,6 +15,8 @@ export interface AudioOutputCallbacks {
 
 export interface AudioOutputCapabilities { crossOriginIsolated: boolean; sharedArrayBuffer: boolean }
 
+const PCM_PROGRESS_INTERVAL_FRAMES = 512
+
 export interface AudioParamLike {
   value: number
   cancelScheduledValues(time: number): void
@@ -66,6 +68,8 @@ export interface AudioOutputLike {
   readonly transport: AudioTransportKind
   readonly state: AudioOutputState
   readonly contextTime: number
+  /** Present only after the current-epoch Worklet accepts actual sample progress. */
+  readonly pcmProgressSupported?: boolean
   initialize(channels: number, epoch: number): Promise<void>
   /**
    * Whether `frames` can be handed over right now. `enqueue` past the transport limit is a
@@ -81,6 +85,8 @@ export interface AudioOutputLike {
   setPlaybackRate(rate: number, epoch: number): void
   setVolume(value: number): void
   setMuted(value: boolean): void
+  /** Signal decoder EOF only after every held PCM block has been enqueued. */
+  finish(epoch: number): void
   close(): void
 }
 
@@ -96,6 +102,7 @@ export class AudioWorkletOutput implements AudioOutputLike {
   #shared: SharedPcmRingBuffer | null = null
   #messages: MessagePcmTransport | null = null
   #sharedListener: ((event: MessageEvent<AudioWorkletOutputMessage>) => void) | null = null
+  #sharedProgressSupported = false
   #channels = 0
   #renderedFrames = 0
   #state: AudioOutputState = 'uninitialized'
@@ -105,6 +112,8 @@ export class AudioWorkletOutput implements AudioOutputLike {
   #volume = 1
   #muted = false
   #closed = false
+  #requestedPlaying = false
+  #endOfStream = false
 
   constructor(options: AudioWorkletOutputOptions) {
     this.#options = options.options
@@ -121,6 +130,7 @@ export class AudioWorkletOutput implements AudioOutputLike {
   get transport(): AudioTransportKind { return this.#transport }
   get state(): AudioOutputState { return this.#state }
   get contextTime(): number { return this.#context?.currentTime ?? 0 }
+  get pcmProgressSupported(): boolean { return this.#shared ? this.#sharedProgressSupported : this.#messages?.progressSupported ?? false }
 
   async initialize(channels: number, epoch: number): Promise<void> {
     this.#ensureOpen()
@@ -157,25 +167,37 @@ export class AudioWorkletOutput implements AudioOutputLike {
       const capacityFrames = Math.max(1, Math.ceil(this.#options.maxBufferedDuration * context.sampleRate / 1_000_000))
       if (this.#capabilities.crossOriginIsolated && this.#capabilities.sharedArrayBuffer && typeof SharedArrayBuffer !== 'undefined') {
         this.#shared = new SharedPcmRingBuffer(capacityFrames, channels)
+        this.#shared.reset(epoch)
         const descriptor = this.#shared.descriptor
         this.#node.port.postMessage({ type: 'shared-init', epoch, channels, capacityFrames, header: descriptor.header, samples: descriptor.samples } as AudioWorkletInputMessage)
         this.#sharedListener = (event) => {
           const message = event.data
           if (message.epoch !== this.#epoch) return
+          if (message.type === 'progress-ready' && message.intervalFrames === PCM_PROGRESS_INTERVAL_FRAMES) this.#sharedProgressSupported = true
+          if (message.type === 'progress' && this.#sharedProgressSupported && Number.isSafeInteger(message.renderedFrames) && message.renderedFrames >= 0) {
+            const actual = this.#shared?.renderedFrames ?? 0
+            // The notification is a wakeup. The atomic counter is authoritative,
+            // and may already be ahead of this queued message.
+            if (message.renderedFrames <= actual && actual > this.#renderedFrames) this.#handleConsumed(actual, message.epoch)
+          }
           if (message.type === 'underrun') this.#handleUnderrun(message.epoch)
+          if (message.type === 'state' && message.state === 'running') {
+            this.#handleConsumed(this.#shared?.renderedFrames ?? this.#renderedFrames, message.epoch)
+          }
           if (message.type === 'state' && message.state === 'drained') {
-            this.#renderedFrames = this.#shared?.renderedFrames ?? this.#renderedFrames
-            this.#callbacks.onConsumed(this.#renderedFrames, message.epoch)
-            this.#setState('drained')
+            if (this.#requestedPlaying) this.#setState('drained')
+            this.#handleConsumed(this.#shared?.renderedFrames ?? this.#renderedFrames, message.epoch)
           }
         }
         this.#node.port.addEventListener('message', this.#sharedListener)
         this.#node.port.start?.()
         this.#transport = 'shared-array-buffer'
+        this.#node.port.postMessage({ type: 'reset', epoch, progressIntervalFrames: PCM_PROGRESS_INTERVAL_FRAMES } as AudioWorkletInputMessage)
       } else {
         this.#messages = new MessagePcmTransport(this.#node.port, this.#options.maxMessagePortPendingBlocks, {
-          onConsumed: (frames, messageEpoch) => { this.#renderedFrames += frames; this.#callbacks.onConsumed(this.#renderedFrames, messageEpoch) },
+          onConsumed: (frames, messageEpoch) => this.#handleConsumed(this.#renderedFrames + frames, messageEpoch),
           onUnderrun: (messageEpoch) => this.#handleUnderrun(messageEpoch),
+          onState: (state, messageEpoch) => { if (state === 'drained' && messageEpoch === this.#epoch && this.#requestedPlaying) this.#setState('drained') },
         })
         // The shared path seeds the processor epoch through `shared-init`. This one has no
         // such message, and the processor drops every `pcm` and `playback` whose epoch does
@@ -192,7 +214,7 @@ export class AudioWorkletOutput implements AudioOutputLike {
   }
 
   canAccept(frames: number): boolean {
-    if (this.#closed || !this.#node) return false
+    if (this.#closed || !this.#node || this.#endOfStream) return false
     if (!Number.isSafeInteger(frames) || frames < 0) return false
     if (this.#shared) return frames <= this.#shared.freeFrames
     return this.#messages?.canEnqueue ?? false
@@ -200,6 +222,7 @@ export class AudioWorkletOutput implements AudioOutputLike {
 
   enqueue(block: PcmBlock): void {
     this.#ensureInitialized()
+    if (this.#endOfStream) throw audioError(ErrorCodes.AUDIO_OPERATION_FAILED, 'PCM cannot arrive after audio EOF without reset', false)
     if (block.epoch !== this.#epoch || block.channels !== this.#channels || block.sampleRate !== this.sampleRate) throw audioError(ErrorCodes.AUDIO_OPERATION_FAILED, 'PCM block does not match the active audio output', false)
     if (this.#shared) this.#shared.write(block.data, block.epoch)
     else this.#messages?.enqueue(block)
@@ -214,14 +237,16 @@ export class AudioWorkletOutput implements AudioOutputLike {
   play(epoch: number): void {
     this.#ensureInitialized()
     if (epoch !== this.#epoch) return
+    this.#requestedPlaying = true
     this.#shared?.setPaused(false)
     if (this.#shared) this.#node?.port.postMessage({ type: 'playback', paused: false, rate: this.#rate, epoch })
     else this.#messages?.setPlayback(false, this.#rate, epoch)
-    this.#setState('running')
+    this.#setState(this.#endOfStream && this.bufferedFrames === 0 ? 'drained' : 'running')
   }
 
   pause(epoch: number): void {
     if (this.#closed || epoch !== this.#epoch) return
+    this.#requestedPlaying = false
     this.#shared?.setPaused(true)
     if (this.#shared) this.#node?.port.postMessage({ type: 'playback', paused: true, rate: this.#rate, epoch })
     else this.#messages?.setPlayback(true, this.#rate, epoch)
@@ -231,9 +256,15 @@ export class AudioWorkletOutput implements AudioOutputLike {
   reset(epoch: number): void {
     this.#ensureInitialized()
     this.#epoch = epoch
+    this.#requestedPlaying = false
     this.#renderedFrames = 0
+    this.#endOfStream = false
+    this.#sharedProgressSupported = false
     this.#shared?.reset(epoch)
-    if (this.#shared) this.#node?.port.postMessage({ type: 'reset', epoch })
+    if (this.#shared) {
+      this.#node?.port.postMessage({ type: 'shared-init', ...this.#shared.descriptor, epoch })
+      this.#node?.port.postMessage({ type: 'reset', epoch, progressIntervalFrames: PCM_PROGRESS_INTERVAL_FRAMES })
+    }
     else this.#messages?.reset(epoch)
     this.#setState('ready')
   }
@@ -242,12 +273,19 @@ export class AudioWorkletOutput implements AudioOutputLike {
     if (!Number.isFinite(rate) || rate <= 0 || rate > 16) throw audioError(ErrorCodes.AUDIO_OPERATION_FAILED, 'Audio playback rate is invalid', false)
     this.#rate = rate
     if (epoch !== this.#epoch) return
-    if (this.#shared) this.#node?.port.postMessage({ type: 'playback', paused: this.#state !== 'running', rate, epoch })
-    else this.#messages?.setPlayback(this.#state !== 'running', rate, epoch)
+    if (this.#shared) this.#node?.port.postMessage({ type: 'playback', paused: !this.#requestedPlaying, rate, epoch })
+    else this.#messages?.setPlayback(!this.#requestedPlaying, rate, epoch)
   }
 
   setVolume(value: number): void { if (!Number.isFinite(value) || value < 0 || value > 1) throw audioError(ErrorCodes.AUDIO_OPERATION_FAILED, 'Audio volume is invalid', false); this.#volume = value; this.#applyGain() }
   setMuted(value: boolean): void { this.#muted = value; this.#applyGain() }
+
+  finish(epoch: number): void {
+    this.#ensureInitialized()
+    if (epoch !== this.#epoch || this.#endOfStream) return
+    this.#endOfStream = true
+    this.#node?.port.postMessage({ type: 'end-of-stream', epoch })
+  }
 
   close(): void {
     if (this.#closed) return
@@ -260,10 +298,18 @@ export class AudioWorkletOutput implements AudioOutputLike {
     try { this.#node?.port.close?.() } catch { /* best effort */ }
     void this.#context?.close().catch(() => undefined)
     this.#node = null; this.#gain = null; this.#context = null; this.#shared = null; this.#messages = null; this.#sharedListener = null; this.#transport = 'none'
+    this.#sharedProgressSupported = false
     this.#state = 'closed'
   }
 
-  #handleUnderrun(epoch: number): void { if (epoch !== this.#epoch || this.#closed) return; this.#setState('buffering'); this.#callbacks.onUnderrun(epoch) }
+  #handleConsumed(total: number, epoch: number): void {
+    if (this.#closed || epoch !== this.#epoch) return
+    const advanced = total > this.#renderedFrames
+    this.#renderedFrames = total
+    if (advanced && this.#requestedPlaying && this.#state === 'buffering') this.#setState('running')
+    this.#callbacks.onConsumed(total, epoch)
+  }
+  #handleUnderrun(epoch: number): void { if (epoch !== this.#epoch || this.#closed || !this.#requestedPlaying) return; this.#setState('buffering'); this.#callbacks.onUnderrun(epoch) }
   #setState(state: AudioOutputState): void {
     if (this.#closed || this.#state === state) return
     this.#state = state

@@ -52,11 +52,30 @@ loader.close()
 
 Matroska/WebM 支持 EBML Header、未知长度 Segment/Cluster、Info、Tracks、SimpleBlock、BlockGroup、四种 lacing 和 Cues。无 Cues seek 使用受字节预算限制的 Cluster 前向扫描。WebM 必须由 `DocType=webm` 识别。
 
+超过探测前向扫描预算的文件在识别 Info、Tracks 和前两个 Cluster 后按需继续读取，不把未索引尾部当作 EOF。
+SeekHead 的 Cues 位置先校验 Segment 边界和目标元素类型，再读取受元数据预算限制的索引；有索引的 seek
+按目标 Cluster 开始顺序读取，往回 seek 不会跳过中间 Cluster。无索引远距离 seek 仍受原前向扫描预算限制。
+延迟读取时遇到损坏尾部会返回稳定容器错误。已知源/父元素边界内的 EBML Header 最多合并读取 12 字节，
+不超过 `maxReadRangeBytes`；未知长度或更小预算继续按字段读取。
+
 Cluster packet 读取使用一次操作内的 64 KiB 有界预读窗口，合并相邻 EBML 字段的 Range 请求。
 窗口不跨 Cluster 边界，仍受 `maxReadRangeBytes` 约束；大 packet 分段读取，不整体缓存 Cluster。
-返回数据保留独立所有权，重新加载窗口时继续校验源长度。Probe/MP4 读取不启用此预读，避免扩大元数据探测范围。
+返回数据保留独立所有权，重新加载窗口时继续校验源长度。Probe/MP4 不启用 Cluster 预读；
+EBML Header 的 12 字节合并读取仍限制在源/父元素内。
 
 MP4 支持 `ftyp/moov/trak/mdia/minf/stbl/mdat`、32/64 位 box size、合法 `size=0`、尾部 `moov`、Codec 配置以及 `stts/ctts/stsc/stsz/stco/co64/stss`。Probe 跳过 `mdat` 正文。fMP4 可被识别并输出初始化段轨道信息，但 Phase 2 不实现 fragment packet 流或 MSE 播放。
+
+MP4 的一次 `next()` 先按 DTS 选择最多 32 个压缩包，再按文件 offset 合并同一 `mdat` 内相邻正文读取，
+每个合并 span 不超过 `min(64 KiB, maxReadRangeBytes)`。读取顺序不改变返回的轨道/DTS 顺序和 PTS，
+每个 packet 保留独立字节所有权。大 packet 继续按原 Range 预算分段，零大小 packet 保留；
+合并 span 不跨 `mdat`，不整体缓存 `mdat`，临时 span 不保留到下一次读取或 seek。
+原 Worker 字节预算仍按实际压缩包大小执行；一次批次的 Range 失败不会推进任何未交付包的游标。
+该机制减少多轨电影首次播放的串行小 Range 等待，实际音频与 AI 资格仍以源码绑定的
+[当前验收记录](../../docs/development/rife-round2-acceptance-2026-11-15.md) 为准。
+
+`stts` 允许零解码时间增量，保留编码器尾样本的压缩数据和零时长；展开仍受 `stsz` 样本数与索引预算限制。视频 `frameRate` 从经过校验的非零时长样本计算平均解码帧率，供 AI `auto` 节奏使用；逐帧调度仍以实际 PTS 为准。
+
+AAC-LC 的采样率和声道数取自 AudioSpecificConfig，避免旧 `mp4a` 样本描述将 5.1 错报为双声道。自定义音频目前只接受单声道/双声道；多声道文件可使用原生播放路径。
 
 未知 CodecID/FourCC 会按原值保留，不会用容器名或猜测值填充 `TrackInfo.codec`。
 

@@ -3,6 +3,13 @@ import { ErrorCodes } from '@mx-player-max/types'
 import { createCustomHarness, packet } from './custom-fakes'
 
 describe('CustomMediaPipeline', () => {
+  it('preserves the decoder initialization failure when teardown closes audio', async () => {
+    const harness=createCustomHarness({audio:true})
+    const error={code:ErrorCodes.WEBCODECS_CONFIGURE_FAILED,message:'original video configure error',recoverable:true}
+    harness.decoder().configure.mockImplementationOnce(async()=>{harness.decoder().emitError(error,0)})
+    await expect(harness.pipeline.initialize()).rejects.toMatchObject(error)
+    harness.pipeline.close()
+  })
   it('initializes Demux Worker and VideoDecoder, then exposes pull-based frames', async () => {
     const harness = createCustomHarness({ responses: [
       { packets: [packet(0), packet(1, { kind: 'audio', trackId: 2 })], endOfStream: false },

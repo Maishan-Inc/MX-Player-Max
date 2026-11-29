@@ -4,6 +4,14 @@
 
 状态：自动化质量、安全和短时性能固化已完成；最终发布门禁仍为 **pending/blocked**。
 
+2026-11-14 Windows Chrome 更新：本机 Chrome `157.0.8103.51` / Windows 11 / RTX 5070
+后台 Chrome 50 项、742 项单测、构建/类型检查通过；Native 网络事件误报缓冲、大文件解封装
+提前 EOF 和 Custom 音频背压/恢复缺陷已修复。四组 Native/Custom × 隔离/非隔离均完整播放
+30 分钟，所有已测指标符合原阈值。Native 与后续修复的 Custom 保留各自真实源码指纹，汇总
+明确标记 mixed revisions；CPU 为独立进程采样，物理首音与音画漂移仍未测量。完整发布门禁
+未通过。最新结果见 [`windows-chrome-acceptance-2026-11-14.md`](windows-chrome-acceptance-2026-11-14.md)。
+本文件下方的既有环境和性能数值均为对应历史日期的记录，不替代此次 Chrome 结果；其余浏览器暂不执行。
+
 2026-10-01 本地加固：新增 `release:readiness` 严格门禁与版本/源码指纹校验，发布 job 必须依赖
 独立 acceptance job；普通 schema 检查仍可如实记录 pending。新增 Native/Custom 分离的离线采集、
 分段启动耗时、首 PCM 消费和呈现调度偏差，失败原始 JSON 保留在 `.release-tmp/performance/`。

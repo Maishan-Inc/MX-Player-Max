@@ -8,6 +8,8 @@ Audio 配置只能来自 capability report 的 `query.audio`、对应 `TrackInfo
 
 `AudioDecoderRuntime` 可注入测试 fake。`AudioDecoderAdapter` 保证 epoch/generation：reset 后旧 `AudioData` 立即 close/忽略，必须重新 configure；同步 configure/decode、error/dequeue、nullable duration、flush/reset/close 都映射稳定错误码。encoded chunk 直接使用 DemuxPacket 的 Uint8Array view，不持有已 detach backing buffer。
 
+Opus 的 `onData(data, epoch, sourceTimestamp)` 保留压缩包来源时间戳，供PCM对齐使用；Chrome实测会将后续Opus输出时间戳改为连续样本时间线。adapter按RFC 6716 TOC校验包时长和帧数，计入OpusHead pre-skip，并用有界元数据队列核对输出样本数；不符合对应关系时关闭AudioData并返回 `WEBCODECS_AUDIO_DATA_INVALID`。其他codec保留原有回调。reset/close清除旧时间戳预约。
+
 ## 配置规则
 
 配置只能来自 `MediaCapabilityReport.query.video`、`TrackInfo` 与 `codecPrivate`，且 capability report 的具体视频结果必须为 `supported`。文件名、扩展名和容器 MIME 不参与 Codec 构造。
@@ -23,6 +25,8 @@ Audio 配置只能来自 capability report 的 `query.audio`、对应 `TrackInfo
 `createEncodedVideoChunk()` 保留 DemuxPacket 的 key/delta、整数微秒 timestamp 和 nullable duration；数据直接以现有 `Uint8Array` view 传给构造器。主线程 adapter 不 transfer/detach packet buffer。可选 Worker adapter 通过结构化克隆保护可能共享的 packet backing buffer，并将 `VideoFrame` 作为 transferable 返回。
 
 ## Adapter 与 Worker
+
+AudioDecoder dequeue is a compressed-input queue notification; it can precede PCM output. Core reserves outstanding packets until current-epoch AudioData arrives, while counting held PCM against the same decoder budget. `AudioDecoderAdapterCallbacks.onSkippedPacket?(epoch)` releases a completely consumed codec preroll packet with no AudioData; the Opus adapter emits it only after successful decode acceptance, preserving rejected-packet pre-skip rollback. Reset/flush/close clear Core reservations.
 
 `VideoDecoderRuntime` 是可注入的最小运行时抽象，测试不需要真实浏览器 `VideoDecoder`。`VideoDecoderAdapter` 映射 configure/decode/flush/reset/close 的同步与异步失败；reset 后必须重新 configure，close 幂等，close 后操作返回 `WEBCODECS_ABORTED`。
 

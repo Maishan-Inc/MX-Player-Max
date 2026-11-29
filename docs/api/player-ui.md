@@ -31,6 +31,10 @@ await player.ready
 
 同一个 `host` 同时交给 SDK 与 UI。SDK 管理媒体 surface 与字幕 overlay，UI 只追加自己的控制层。这样 Native video、Custom canvas、字幕和控制条能作为一个容器进入全屏。
 
+WebM/Matroska 大文件的 Custom 路径按需读取后续 Cluster，探测扫描预算不会截断总播放时长。
+SeekHead/Cues 校验通过后支持索引 seek；没有索引时，`player.seek()` 仍受有界前向扫描限制，
+超出预算返回 `CONTAINER_LIMIT_EXCEEDED`。延迟读取的损坏尾部通过稳定容器错误上报，不作为正常 EOF。
+
 ## 2. UI 生命周期
 
 `createPlayerUi(player, options)` 创建但不挂载。`attachPlayerUi(player, container, options)` 创建并立即挂载。两者都返回：
@@ -126,6 +130,10 @@ player.on('playbackchange', ({ snapshot, reason }) => {
 
 未知或非有限媒体时间转换为 `null`，不会把 `NaN`/`Infinity` 传播给 UI。控制器可以显示临时拖拽位置，但播放/音量/展示模式的已提交值只能由后续快照确认。
 
+Native 的 `buffering` 表示播放所需的后续媒体数据不足。正常网络 `progress` 或 `stalled` 在
+HTMLVideo 已有 `HAVE_FUTURE_DATA` 时只更新缓冲范围，不置为缓冲中，也不发布公开 `buffering`
+通知；后续数据恢复后会清除缓冲标志。暂停、结束和 seek 使用各自状态，不作为播放饥饿。
+
 `PlaybackChangeReason` 用于限频或诊断：`load | state | time | buffer | volume | rate | presentation | capabilities | ai | error`。
 
 ### Playback Decision Trace
@@ -161,6 +169,8 @@ UI 侧对应 `features.renderMode`（默认开启）与 `renderMode` / `renderMo
 不会出现一个点了没反应的控件。宿主在别处改了档位时，`subscribe` 会让已打开的设置面板重绘。
 
 ## 4.1 AI 后处理开关
+
+配置、校准、真实帧率与 GPU 诊断的完整说明见 [真实 AI 后处理 API](ai-postprocess.md)。设置面板显示模型加载、实际尺寸校准、降级、失败和超预算状态；开关请求串行执行。FPS 文案仅更新文字，保持键盘焦点。
 
 ```ts
 await player.setAiPostProcess({ superResolution: true })
@@ -354,6 +364,10 @@ SDK/UI/React/Vue 入口是 ESM + declarations；Browser 另外发布 `./iife`、
 UI 稳定错误码：`UI_DESTROYED`、`UI_INVALID_CONTAINER`、`UI_INVALID_OPTIONS`、`UI_OPERATION_FAILED`。公共 UI/播放错误不包含 URL query、字幕全文、DOMException、内部 stack 或宿主异常 message。
 
 当前真实 WASM/Core 接入限于显式 `wasmBaseUrl` 下的 approved VP8 video-only；VP9 仍是受限技术切片。当前不包含 PGS/VobSub、完整 libass、字幕内容编辑器、播放列表业务、Custom 内建预览解码或 Document PiP。迷你播放器是页内停靠，不是 Document Picture-in-Picture。IIFE 只代表 Browser 的 SDK + UI 组合，不代表所有 Codec 已支持。
+
+Custom 音频欠载会设置 `PlaybackSnapshot.buffering`；当前 epoch 的 PCM 实际恢复消费后自动清除，
+不需要宿主再次调用 `play()`。单纯补入 PCM、旧 epoch 回调或暂停期间的迟到回调不会恢复播放。
+复用流在视频队列满时可以优先补充音频，保持轨道内部顺序；压缩包向前读取及字节预算有界。
 
 ## 12. Custom 呈现诊断
 

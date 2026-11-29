@@ -1,5 +1,13 @@
 # 分阶段开发流程
 
+2026-11-29：RT4KSR 五个折叠卷积的空间配对已实现。720p30 完整 RIFE＋SR 输出 1440p60 的 60 秒平均门槛在本机两环境均通过；未完成同源码长期及跨浏览器验收。 [v8 实现、对照和后续门槛](sr-deploy-spatial-pair-v8.md)。以下旧版本进度按其日期保留。
+
+2026-11-28：v5 提交资源复用已在同源码 44/44 短资格验证，长期队列因隔离组合音频欠载及游戏中断 failed，未建立完整十例资格。当前 v6 共享 PCM 正常消费反馈与 Core 连续有界补帧已有失败先行合同，CPU 工程及新源码媒体/长期仍待验证，GPU 保持停止。VP9 正式候选/dav1d AV1 插件已实现，公开 WASM 仍 restricted；[当前任务与证据](rife-vp9-av1-tasks-2026-11-15.md)保留三阶段条件、原失败及全部独立审查缺口。下方日期化段落是历史快照。
+
+2026-11-22 当前三阶段source6d0e/3f4d：RIFE第二轮完整实现、原六档/A长期和C原平均门槛通过；B非隔离音频欠载失败，C持续低速区间仍限制体验，整体active。VP9正式候选与dav1d AV1专用WASM已通过Chrome158专项22/24，公开资产restricted。[本修订交付、身份、完整窗口及退出](evidence/rife-vp9-av1-2026-11-15/source-feature-final-2026-11-22-1795279954773/delivery-final.md)记录1002单元/140文件、50质量检查和20个JS包结构。绑定复用候选未采用，发布/其他实机/物理音画/Docker继续各自pending；下方旧阶段记录不覆盖当前事实。
+
+2026-11-15 阶段10.3接续：已有VP9切片现通过公共codec工厂进入Core正式组合边界；生产审查过滤保持restricted不可选择，内部工装验证完整轨道、原子WebCodecs回退、既有音频和8/10bit帧像素。AV1 dav1d及AI共同最终长测继续按 [三阶段任务](rife-vp9-av1-tasks-2026-11-15.md) 顺序推进，技术接通不等于公开可发布。
+
 本文件是阶段计划的概览。每阶段的任务、测试和退出条件见 `execution-plan.md`，那份文件是阶段编号的唯一权威。
 
 ## 阶段 0：规范与脚手架
@@ -83,3 +91,13 @@ postprocess 数值/资源/epoch 固化、明确 Range/Worker/Audio/GPU 错误、
 automation 已运行但启动、缓冲和帧丢失阈值未通过，独立音画漂移/CPU/功耗仍不可观测；本机无 Docker CLI，
 Phase 10.2 WASM 审批已通过；当前阻塞项仅为实机、性能和 Docker 技术证据。不得用 Playwright、
 fake runtime 或短 smoke 填充这些行。完成后才进入 HLS/DASH、PGS/VobSub、移动端和 DRM 子项目。
+
+2026-11-14 当前 Windows Chrome `157.0.8103.51` 已完成 Native/WebCodecs/VP8 WASM 功能复测，
+后台 50 项回归、742 项单测及构建/类型检查通过；四组 30 分钟长跑全部完成，所有已测指标
+符合原阈值。Native/Custom 保留各自修复版本的指纹，CPU 进程采样已实现。完整性能门禁仍需
+独立首音与物理音画漂移测量；Chrome 上一稳定大版本及其余实机浏览器未在此次运行。最新状态见
+[`windows-chrome-acceptance-2026-11-14.md`](windows-chrome-acceptance-2026-11-14.md)。
+
+2026-11-15补充：当前c917d284完成Windows Chrome157 / RTX5070真实AI实用化，SR720p30x2、RIFE720p30→60、组合360p30→720p60×隔离/非隔离共六组各1800秒有效AI全部达到原门槛，音频underrun/overflow与renderer fallback为零。813单元/117文件、25质量脚本、16 Chrome AI、数值/画质/校准门禁及测试退出证据见 [AI验收报告](ai-usability-acceptance-2026-11-14.md)。旧隔离SR失败、12个高负载性能失败、倍速及物理输出限制保留；完整发布门禁继续按上述范围执行。
+
+2026-11-15第二轮当前资格：旧renderer黑画面使上述旧计数长测不能作为有效画面最终资格，原证据保留。当前renderer的原六组短测/完整模型/画质/稳定性通过，新720p完整组合和持续1.25倍速未达门槛。VP9公共候选/Core回退完成22项Chrome；dav1d AV1 Main8bit420专用single/SIMD、公共MXWF/Worker/工厂/Core完成24项Chrome（含独立像素/色彩、双环境40秒真实Opus），40项AV1单测和全仓933单测通过。VP9/AV1仍restricted，法律/线程/实机范围独立pending。三阶段共同修订冻结后的适用回归和原六组各1800秒AI长期资格尚待执行；详见[当前任务](rife-vp9-av1-tasks-2026-11-15.md)和[AV1验收](av1-dav1d-acceptance-2026-11-15.md)。

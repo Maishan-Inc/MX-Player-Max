@@ -1,5 +1,13 @@
 # Phase 10 验收记录
 
+2026-11-29：当前v6 source `f0b2525f…` / demo `7e898c23…` 已实际完成Chrome158.0.8127.37的VP9 22项、AV1 24项专项，真实Worker/像素/原子回退/Seek/EOS/既有Opus音频通过。Audio/Core新补帧逻辑的共同源码验证成立；Codec产物与v5相同，公开restricted与threaded/法律/独立机器/其他profile/grain/HDR/实机限制保持。AI同源码完整短资格与1800秒仍在[当前队列](evidence/rife-vp9-av1-2026-11-15/rife-audio-refill-formal-v6-1795880841789/status.json)验证，整体未完成。
+
+2026-11-28：v5 `eead7baa…`/Chrome 158.0.8127.37 的 VP9 22 项、dav1d AV1 24 项专项已通过，现有生产候选与审查默认值保留。当前 v6 修改仅涉及共享 PCM 反馈与 Core 有界补帧，须重新绑定共同源码进行适用回归；不能继承 v5 媒体资格。公开 VP9/AV1 WASM 仍 restricted，threaded host glue、法律/专利、独立机器重建及未验证 profile/grain/HDR/其他实机分别 pending。技术和发布状态见 [三阶段任务](rife-vp9-av1-tasks-2026-11-15.md)。
+
+2026-11-22 最新：source6d0e/3f4d的当前Chrome158专项VP922/AV124全部通过，正式插件/公共工厂/Core原子回退与真实像素/既有音频范围见[共同Codec复核](evidence/rife-vp9-av1-2026-11-15/source-feature-codecs-review-2026-11-21-v1.md)。VP9/AV1保持restricted，线程、法律审查、独立机器重建与HDR限制不扩张；20个JS包结构检查通过不等于二进制批准。AI十例9/10另有[本修订报告](evidence/rife-vp9-av1-2026-11-15/source-feature-final-2026-11-22-1795279954773/delivery-final.md)。下方日期化记录是历史时点。
+
+2026-11-15 接续说明：公共 codec 工厂、完整轨道声明、Core 注册/审查过滤、AI/WASM 后备和视频 WASM＋既有 WebCodecs 音频组合已接通。当前 Chrome157 双环境已完成20项接入/逐帧像素回归；连续40秒专项与最终共同修订回归状态见 [三阶段任务](rife-vp9-av1-tasks-2026-11-15.md)。VP9 仍为 restricted，缺审查、clean-room 构建及 threaded host glue，公开分发范围仍为批准的 VP8 single/SIMD。以下日期化记录保留原历史判定，不将旧“Core未注册”当作本轮源码状态。
+
 日期：2026-08-12；审核更新：2026-08-20
 
 ## 实现状态
@@ -130,3 +138,7 @@ demo 3。真实 VP8 packet 测试经过
 
 Phase 10.2 的许可证/专利门禁和项目所有者授权已完成，后续阶段可继续使用批准的 VP8 资产。
 自动化仍只证明仓库合同；`threaded` host glue、实机浏览器和其他 Codec 必须按各自技术门禁继续验证。
+
+## 2026-11-15 专用Codec接入进展
+
+VP9公共工厂/策略/Core原子回退已完成当前Windows Chrome技术验证，22项隔离/非隔离、8/10-bit像素与40秒真实Opus连续播放通过；资产仍restricted。dav1d1.5.4 AV1 Main8bit420新增实际single/SIMD、公共MXWF/Worker/工厂/Core；同机器独立构建目录的二进制SHA一致，Main8与真实10-bit/grain排除、输入边界/内存/reset34单测及六组MP4/WebM/odd逐帧Chrome参考通过，完整SDK矩阵正在运行。后续验收详见[VP9](vp9-sdk-acceptance-2026-11-15.md)、[AV1](av1-dav1d-acceptance-2026-11-15.md)；旧491/20包计数是原阶段时点，不替代当前自动计数。两个新codec均无公开发布审批，AV1线程变体已排除，现有VP8批准不扩展到其他codec。

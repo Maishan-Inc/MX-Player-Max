@@ -195,13 +195,15 @@ export interface DecodedVideoFrame {
   epoch: number
 }
 
-/** GPU-resident frame exchanged between postprocess and a GPU-capable renderer. */
+/** GPU-resident rgba8unorm frame with top-left origin, within its texture bounds. */
 export interface GpuVideoFrame {
   readonly texture: GPUTexture
   readonly width: number
   readonly height: number
   readonly timestamp: Micros
   readonly epoch?: number
+  /** Submitted GPU work must complete before presentation or returning this texture. */
+  readonly completion?: Promise<void>
   /** Return the texture to its bounded pool exactly once. */
   readonly release: () => void
 }
@@ -501,6 +503,42 @@ export interface WasmDecoderDeclaration {
   variants?: readonly ('single' | 'simd' | 'threaded')[]
 }
 
+/** Packet decoder contract shared by codec factories; it contains no runtime selection logic. */
+export interface WasmVideoDecoderCallbacks {
+  onFrame(frame: VideoFrame, epoch: number): void
+  onError(error: EngineError, epoch: number): void
+  onDequeue(epoch: number): void
+}
+
+export interface WasmVideoDecoderAdapter {
+  readonly decodeQueueSize: number
+  configure(config: VideoDecoderConfig, supported: boolean, epoch: number): Promise<void>
+  decode(packet: DemuxPacket, epoch: number): void
+  flush(epoch: number): Promise<void>
+  reset(epoch: number): Promise<void>
+  close(): void
+}
+
+export interface WasmVideoDecoderFactoryContext {
+  readonly baseUrl: string
+  readonly track: TrackInfo
+  readonly capabilities: CapabilitySnapshot
+  readonly callbacks: WasmVideoDecoderCallbacks
+}
+
+/**
+ * A lazy codec registration. declare/configure must not load assets or probe WASM features;
+ * Core calls create only after this candidate is selected and its WASM capabilities are probed.
+ * review reflects the actual asset manifest, independently of technical test authorization.
+ */
+export interface WasmVideoDecoderRegistration {
+  readonly id: string
+  readonly review: 'approved' | 'restricted' | 'pending'
+  declare(track: TrackInfo): WasmDecoderDeclaration | null
+  configuration(track: TrackInfo): VideoDecoderConfig
+  create(context: WasmVideoDecoderFactoryContext): WasmVideoDecoderAdapter
+}
+
 /**
  * A codec a decoder backend will actually attempt. Capability probing answers whether the *browser*
  * can decode something; this answers whether the backend behind a candidate is willing to, which is
@@ -603,6 +641,8 @@ export interface CapabilityContext {
   snapshot: CapabilitySnapshot
   media: MediaCapabilityReport
   wasmDecoders?: readonly WasmDecoderDeclaration[]
+  /** A video WASM candidate may use the independently verified existing AudioDecoder backend. */
+  wasmAudioBackend?: 'webcodecs'
   /**
    * What the WebCodecs backend itself will attempt. Without it the strategy layer can only see the
    * browser's verdict and will rank a candidate the backend rejects at initialisation time.
@@ -624,6 +664,8 @@ export interface BackendCandidate {
   kind: BackendKind
   videoCodec: string | null
   audioCodec: string | null
+  /** Present for mixed WASM video / WebCodecs audio; it does not declare WASM audio support. */
+  audioBackend?: 'webcodecs'
   renderer: RendererKind
   score: number
   reasons: string[]
@@ -957,6 +999,52 @@ export interface AiPostProcessStatus {
   readonly tier: AiQualityTier
   readonly interpolation: AiStageStatus
   readonly superResolution: AiStageStatus
+  readonly diagnostics?: AiPostProcessDiagnostics
+}
+
+/** Logical GPU submissions; headless values do not measure physical scanout. */
+/** Allocated buffer/texture sizes; excludes driver overhead and other processes. */
+export interface AiGpuResourceStats {
+  readonly weightsBytes: number
+  readonly activationsBytes: number
+  readonly outputsBytes: number
+  readonly uploadsBytes: number
+  readonly parametersBytes: number
+}
+
+/** Final GPU outputs submitted by the bounded AI consumer; not display scanout. */
+export interface AiGpuCompletionStats {
+  readonly submittedGpuOutputs: number
+  readonly completedGpuOutputs: number
+  readonly rejectedGpuOutputs: number
+  readonly inFlightGpuOutputs: number
+  readonly maximumInFlightGpuOutputs: number
+}
+
+export interface AiPostProcessDiagnostics {
+  readonly sceneCut?: AiSceneCutDiagnostics
+  readonly gpuResources?: AiGpuResourceStats
+  /** Cumulative completion accounting includes stale work, which never counts as enhancement. */
+  readonly gpuCompletions?: AiGpuCompletionStats
+  readonly state: 'idle' | 'loading' | 'calibrating' | 'ready' | 'degraded' | 'failed'
+  readonly targetFps: number
+  readonly measuredFps: number
+  /** Total presented GPU-enhanced outputs; decoded interpolation endpoints are excluded. */
+  readonly presentedEnhancedFrames?: number
+  readonly inputWidth?: number
+  readonly inputHeight?: number
+  readonly outputWidth?: number
+  readonly outputHeight?: number
+  /** Allocated GPU resource sizes, not driver-measured VRAM. */
+  readonly gpuResourceBytes?: number
+  readonly enhancedFrames: number
+  readonly interpolatedFrames: number
+  readonly inferenceP50Ms: number
+  readonly inferenceP95Ms: number
+  readonly frameBudgetMs: number
+  readonly degradationReason: string | null
+  readonly requestedInterpolation: boolean
+  readonly requestedSuperResolution: boolean
 }
 
 /** Runtime request to switch AI post-processing stages on or off. */
@@ -1216,7 +1304,28 @@ export const ErrorCodes = {
 
 export type AiQualityTier = 'off' | 'low' | 'medium' | 'high' | 'ultra'
 
+export type AiSceneCutProtection = 'off' | 'conservative'
+
+/** Detector work is separate from genuine RIFE generation and renderer submissions. */
+export interface AiSceneCutDiagnostics {
+  readonly mode: 'conservative'
+  readonly detectedPairs: number
+  /** Playback protection calls; calibration is excluded. Not generated frames. */
+  readonly heldSynthesisRequests: number
+  readonly sampledPairs: number
+  readonly detectionP50Ms: number
+  readonly detectionP95Ms: number
+  readonly samplingBackend?: 'gpu' | 'planar' | 'mixed'
+  /** Actual allocated CPU byte buffer for I420 readback; numeric grids are separate. */
+  readonly cpuReadbackBytes?: number
+  readonly planarFallbacks?: number
+}
+
 export interface AiPostProcessConfig {
+  /** Default conservative; off retains unprotected full-model interpolation. */
+  readonly sceneCutProtection?: AiSceneCutProtection
+  /** Default planar-preferred for verified I4208/BT709; GPU is the fallback/reference. */
+  readonly sceneCutDetection?: 'gpu' | 'planar-preferred'
   readonly interpolation?: 'off' | 'auto' | 'target-60' | 'target-120'
   readonly superResolution?: 'off' | 'auto' | 'x2'
   readonly maxTier?: AiQualityTier
@@ -1229,6 +1338,8 @@ export interface MXPlayerOptions {
   source: SourceDescriptor
   intent?: PlaybackIntent
   wasmBaseUrl?: string
+  /** Codec factories replace the built-in registry; only approved assets enter production candidates. */
+  wasmVideoDecoders?: readonly WasmVideoDecoderRegistration[]
   aiModelBaseUrl?: string
   aiPostProcess?: AiPostProcessConfig
   autoplay?: boolean

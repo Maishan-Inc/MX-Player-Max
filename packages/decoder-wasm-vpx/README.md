@@ -1,5 +1,7 @@
 # @mx-player-max/decoder-wasm-vpx
 
+2026-11-15: public `createLibvpxVp8Registration()` / `createLibvpxVp9Registration()` now implement the lazy codec factory contract consumed by Core. Only actual approved review enters normal SDK candidates. VP9 remains restricted and excluded from published binaries; its existing profile 0 I420 / profile 2 I420P10 slice is exercised by a separate internal Worker and Core review injection. WASM video may use the independently verified existing WebCodecs audio backend without claiming WASM audio. See [public API](../../docs/api/wasm-decoders.md) and [current task evidence](../../docs/development/rife-vp9-av1-tasks-2026-11-15.md); the older Phase 10.2 notes below describe their historical scope.
+
 Approved Phase 10.2 libvpx VP8 decoder plugin. It accepts video-only VP8 8-bit 4:2:0 tracks and emits I420 `VideoFrame` objects through MXWF frame ABI v1.
 
 The project owner approved all three recorded variants for the repository license and patent gate on 2026-08-20. Their BSD-3-Clause license, WebM patent grant, immutable upstream commit, compiler, build flags, byte lengths, and SHA-256 values are recorded in `wasm/PROVENANCE.md`. The npm package and release manifest include only `single` and `simd`; applications may use those assets through an explicit `wasmBaseUrl`.

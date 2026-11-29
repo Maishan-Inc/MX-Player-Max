@@ -1,9 +1,12 @@
 import type { MxaiModel } from '../assets/mxai'
 import type { PipelineFrame } from '../types'
+import type { AiGpuResourceStats } from '@mx-player-max/types'
 import { createRt4kSrGraph, type GpuGraphLayer, type GpuGraphSlot, type GpuModelGraph, type GpuTensorStore } from './graph'
 import { PackedTexturePool, type PackedTexture } from './packed'
 import { TexturePool, type PooledTexture } from './texture-pool'
-import { PACKED_CONVOLUTION_WGSL, PACKED_INPUT_WGSL, PACKED_LAYER_NORM_WGSL, PACKED_PIXEL_SHUFFLE_X4_WGSL, PACKED_PIXEL_UNSHUFFLE_WGSL } from './wgsl'
+import { spatialDeployShader, supportsSpatialDeploy } from './spatial-deploy'
+import { uploadConvolutionWeights } from './conv-weights'
+import { PACKED_CONVOLUTION_WGSL, PACKED_INPUT_WGSL, PACKED_LAYER_NORM_WGSL, PACKED_PIXEL_SHUFFLE_X4_WGSL, PACKED_PIXEL_UNSHUFFLE_WGSL, specializePackedConvolution } from './wgsl'
 
 const ACTIVATION_CODE: Record<GpuGraphLayer['activation'], number> = { none: 0, relu: 1, 'leaky-relu': 2, gelu: 3 }
 const PAD_CODE = { zero: 0, clamp: 1, constant: 2 } as const
@@ -13,6 +16,16 @@ type ParamsWriter = (values: ArrayBufferView) => GPUBufferBinding
 
 function arrayView(texture: PackedTexture): GPUTextureView {
   return texture.texture.createView({ dimension: '2d-array', arrayLayerCount: texture.groups })
+}
+
+export interface Rt4kSrExecutorOptions {
+  device: GPUDevice
+  queue?: GPUQueue
+  model: MxaiModel
+  tensorStore: GpuTensorStore
+  texturePoolCapacity?: number
+  /** Use the original single-pixel implementation for numerical and timing comparisons. */
+  deployConvolution?: 'spatial-pair' | 'reference'
 }
 
 /**
@@ -30,6 +43,9 @@ export class Rt4kSrGraphExecutor {
   readonly #inputPipeline: GPUComputePipeline
   readonly #unshufflePipeline: GPUComputePipeline
   readonly #convPipeline: GPUComputePipeline
+  readonly #convolutions = new Map<string, GPUComputePipeline>()
+  readonly #pairedLayers = new Set<string>()
+  readonly #packedWeights = new Map<string, GPUBuffer>()
   readonly #normPipeline: GPUComputePipeline
   readonly #shufflePipeline: GPUComputePipeline
   /** One uniform buffer, one aligned slot per pass, so a single submission carries every layer's params. */
@@ -37,12 +53,15 @@ export class Rt4kSrGraphExecutor {
   readonly #uniformStride: number
   readonly #zero: GPUBuffer
   #closed = false
+  #resolution = ''
+  get resourceStats(): AiGpuResourceStats { return { weightsBytes:[...this.#packedWeights.values()].reduce((sum,b)=>sum+(b.size??0),0),activationsBytes:this.#packedPool.allocatedBytes,outputsBytes:this.#outputPool.allocatedBytes,uploadsBytes:0,parametersBytes:(this.#uniforms.size??0)+(this.#zero.size??0) } }
+  get resourceBytes(): number { return Object.values(this.resourceStats).reduce((sum,value)=>sum+value,0) }
 
-  static create(options: { device: GPUDevice; queue?: GPUQueue; model: MxaiModel; tensorStore: GpuTensorStore; texturePoolCapacity?: number }): Rt4kSrGraphExecutor {
+  static create(options: Rt4kSrExecutorOptions): Rt4kSrGraphExecutor {
     return new Rt4kSrGraphExecutor(options)
   }
 
-  private constructor(options: { device: GPUDevice; queue?: GPUQueue; model: MxaiModel; tensorStore: GpuTensorStore; texturePoolCapacity?: number }) {
+  private constructor(options: Rt4kSrExecutorOptions) {
     this.#device = options.device
     this.#queue = options.queue ?? options.device.queue
     this.#store = options.tensorStore
@@ -52,6 +71,24 @@ export class Rt4kSrGraphExecutor {
     this.#inputPipeline = makePipeline(this.#device, PACKED_INPUT_WGSL, 'main')
     this.#unshufflePipeline = makePipeline(this.#device, PACKED_PIXEL_UNSHUFFLE_WGSL, 'main')
     this.#convPipeline = makePipeline(this.#device, PACKED_CONVOLUTION_WGSL, 'main')
+    for (const layer of this.graph.layers) if (layer.kind === 'conv') {
+      if (!this.#packedWeights.has(layer.weight)) {
+        const tensor = options.model.tensors.get(layer.weight)
+        if (!tensor) throw new Error('Missing convolution weight')
+        this.#packedWeights.set(layer.weight, uploadConvolutionWeights(this.#device, tensor))
+      }
+      const paired = options.deployConvolution !== 'reference' && supportsSpatialDeploy(layer)
+      if (paired) this.#pairedLayers.add(layer.id)
+      const key = `${paired ? layer.activation : 'reference'}/${layer.inputChannels}/${layer.outputChannels}/${layer.kernel}/${layer.stride}`
+      let pipeline = this.#convolutions.get(key)
+      if (!pipeline) {
+        const shader = paired ? spatialDeployShader(layer.activation === 'gelu')
+          : specializePackedConvolution(layer.inputChannels, layer.outputChannels, layer.kernel, layer.stride)
+        pipeline = makePipeline(this.#device, shader, 'main')
+        this.#convolutions.set(key, pipeline)
+      }
+      this.#convolutions.set(layer.id, pipeline)
+    }
     this.#normPipeline = makePipeline(this.#device, PACKED_LAYER_NORM_WGSL, 'main')
     this.#shufflePipeline = makePipeline(this.#device, PACKED_PIXEL_SHUFFLE_X4_WGSL, 'main')
     // Input pack, unshuffle, one slot per layer, then the output shuffle.
@@ -62,9 +99,20 @@ export class Rt4kSrGraphExecutor {
     this.#queue.writeBuffer(this.#zero, 0, new Float32Array([0]))
   }
 
-  async process(source: GPUTexture, width: number, height: number, _epoch: number, timestamp: number): Promise<PipelineFrame> {
+  process(source: GPUTexture, width: number, height: number, epoch: number, timestamp: number): Promise<PipelineFrame> {
+    return this.#process(source, width, height, epoch, timestamp, true)
+  }
+
+  /** Return a submitted full-model output, with its real GPU completion promise. */
+  processQueued(source: GPUTexture, width: number, height: number, epoch: number, timestamp: number): Promise<PipelineFrame> {
+    return this.#process(source, width, height, epoch, timestamp, false)
+  }
+
+  async #process(source: GPUTexture, width: number, height: number, _epoch: number, timestamp: number, waitForCompletion: boolean): Promise<PipelineFrame> {
     if (this.#closed) throw new Error('RT4KSR graph is closed')
-    if (width % 2 !== 0 || height % 2 !== 0) throw new Error('RT4KSR requires even input dimensions')
+    const paddedWidth = Math.ceil(width / 2) * 2, paddedHeight = Math.ceil(height / 2) * 2
+    const resolution = `${width}x${height}`
+    if (resolution !== this.#resolution) { this.#packedPool.trimFree(); this.#outputPool.trimFree(); this.#resolution = resolution }
     const slots = new Map<GpuGraphSlot, PackedTexture>()
     const isHeld = (texture: PackedTexture): boolean => {
       for (const held of slots.values()) if (held === texture) return true
@@ -78,17 +126,18 @@ export class Rt4kSrGraphExecutor {
     // the governor needs in order to measure the frame.
     const encoder = this.#device.createCommandEncoder()
     let slot = 0
+    const uniformBytes = new Uint8Array((this.graph.layers.length + 3) * this.#uniformStride)
     const params = (values: ArrayBufferView): GPUBufferBinding => {
       const offset = slot * this.#uniformStride
       slot += 1
-      this.#queue.writeBuffer(this.#uniforms, offset, values.buffer as ArrayBuffer, values.byteOffset, values.byteLength)
+      uniformBytes.set(new Uint8Array(values.buffer, values.byteOffset, values.byteLength), offset)
       return { buffer: this.#uniforms, offset, size: this.#uniformStride }
     }
     try {
-      current = this.#packedPool.acquire(width, height, 3)
+      current = this.#packedPool.acquire(paddedWidth, paddedHeight, 3)
       this.#runInput(encoder, params, source, current, width, height)
-      pending = this.#packedPool.acquire(Math.floor(width / 2), Math.floor(height / 2), 12)
-      this.#runUnshuffle(encoder, params, current, pending, width, height)
+      pending = this.#packedPool.acquire(paddedWidth / 2, paddedHeight / 2, 12)
+      this.#runUnshuffle(encoder, params, current, pending, paddedWidth, paddedHeight)
       current.release()
       current = pending
       pending = null
@@ -113,12 +162,15 @@ export class Rt4kSrGraphExecutor {
       }
 
       result = this.#outputPool.acquire(width * 2, height * 2)
-      this.#runShuffle(encoder, params, current, result, width / 2, height / 2)
+      this.#runShuffle(encoder, params, current, result, paddedWidth / 2, paddedHeight / 2)
+      this.#queue.writeBuffer(this.#uniforms, 0, uniformBytes)
       this.#queue.submit([encoder.finish()])
-      await this.#queue.onSubmittedWorkDone()
+      const completion = this.#queue.onSubmittedWorkDone()
+      void completion.catch(() => {})
+      if (waitForCompletion) await completion
       current.release()
       current = null
-      const frame: PipelineFrame = { location: 'gpu', texture: result.texture, width: result.width, height: result.height, timestamp, release: result.release }
+      const frame: PipelineFrame = { location: 'gpu', texture: result.texture, width: result.width, height: result.height, timestamp, release: result.release, completion }
       result = null
       return frame
     } catch (error) {
@@ -140,14 +192,15 @@ export class Rt4kSrGraphExecutor {
     }
     this.#packedPool.close()
     this.#outputPool.close()
+    for (const buffer of this.#packedWeights.values()) buffer.destroy()
   }
 
   #runInput(encoder: GPUCommandEncoder, params: ParamsWriter, source: GPUTexture, output: PackedTexture, width: number, height: number): void {
     this.#record(encoder, this.#inputPipeline, [
       { binding: 0, resource: source.createView() },
       { binding: 1, resource: arrayView(output) },
-      { binding: 2, resource: params(new Uint32Array([width, height, width, height])) },
-    ], Math.ceil(width / 8), Math.ceil(height / 8), 1)
+      { binding: 2, resource: params(new Uint32Array([output.width, output.height, width, height])) },
+    ], Math.ceil(output.width / 8), Math.ceil(output.height / 8), 1)
   }
 
   #runUnshuffle(encoder: GPUCommandEncoder, params: ParamsWriter, input: PackedTexture, output: PackedTexture, width: number, height: number): void {
@@ -175,15 +228,21 @@ export class Rt4kSrGraphExecutor {
     ]
     words.forEach((word, index) => view.setUint32(index * 4, word, true))
     view.setFloat32(56, layer.leakySlope ?? 0.05, true)
-    this.#record(encoder, this.#convPipeline, [
+    const paired = this.#pairedLayers.has(layer.id)
+    const entries: GPUBindGroupEntry[] = [
       { binding: 0, resource: arrayView(input) },
       { binding: 1, resource: arrayView(output) },
-      { binding: 2, resource: { buffer: weights.buffer } },
+      { binding: 2, resource: { buffer: this.#packedWeights.get(layer.weight) ?? weights.buffer } },
       { binding: 3, resource: { buffer: bias?.buffer ?? this.#zero } },
       { binding: 4, resource: params(new Uint8Array(values)) },
+    ]
+    // The paired zero-padding shader statically uses neither of these bindings.
+    if (!paired) entries.push(
       { binding: 5, resource: arrayView(residual ?? input) },
       { binding: 6, resource: { buffer: padValues?.buffer ?? this.#zero } },
-    ], Math.ceil(output.width / 8), Math.ceil(output.height / 8), output.groups)
+    )
+    this.#record(encoder, this.#convolutions.get(layer.id) ?? this.#convPipeline, entries,
+      Math.ceil(output.width / (paired ? 16 : 8)), Math.ceil(output.height / 8), output.groups)
   }
 
   #runNorm(encoder: GPUCommandEncoder, params: ParamsWriter, input: PackedTexture, output: PackedTexture, layer: GpuGraphLayer): void {

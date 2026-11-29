@@ -114,9 +114,9 @@ function simpleBlock(track: number, timestamp: number, flags: number, payload: U
   return element(0xa3, blockPayload(track, timestamp, flags, payload))
 }
 
-function cuePoint(clusterPosition: number): Uint8Array {
+function cuePoint(clusterPosition: number, timestamp = 0): Uint8Array {
   return element(0xbb, concat(
-    uintElement(0xb3, 0),
+    uintElement(0xb3, timestamp),
     element(0xb7, concat(uintElement(0xf7, 1), uintElement(0xf1, clusterPosition))),
   ))
 }
@@ -190,4 +190,46 @@ export function createEbmlFixture(options: EbmlFixtureOptions = {}): Uint8Array 
 
 export function createInvalidEbmlVarintFixture(): Uint8Array {
   return concat(Uint8Array.of(0x1a, 0x45, 0xdf, 0xa3, 0), new Uint8Array(16))
+}
+
+/** Small multi-cluster stream; tests lower the scan budget instead of allocating a huge file. */
+export function createMultiClusterEbmlFixture(options: {
+  clusters?: number
+  seekHead?: boolean
+  invalidSeekPosition?: boolean
+  wrongSeekTarget?: boolean
+  unknownCluster?: boolean
+  corruptLastCluster?: boolean
+} = {}): Uint8Array {
+  const count = options.clusters ?? 40
+  const header = element(0x1a45dfa3, textElement(0x4282, 'webm'))
+  const info = element(0x1549a966, concat(uintElement(0x2ad7b1, 1_000_000), element(0x4489, float64(count * 1000))))
+  const tracks = element(0x1654ae6b, concat(
+    trackEntry({ number: 1, type: 1, codecId: 'V_VP8' }),
+    trackEntry({ number: 2, type: 2, codecId: 'A_OPUS' }),
+  ))
+  const clusters = Array.from({ length: count }, (_, index) => element(0x1f43b675, concat(
+    uintElement(0xe7, index * 1000),
+    simpleBlock(1, 0, 0x80, Uint8Array.of(index)),
+    simpleBlock(2, 0, 0x80, Uint8Array.of(index)),
+  ), options.unknownCluster === true))
+  if (options.corruptLastCluster === true) clusters[count - 1]![0] = 0
+  const seekHead = (position: number): Uint8Array => {
+    const positionBytes = new Uint8Array(4)
+    new DataView(positionBytes.buffer).setUint32(0, position)
+    return element(0x114d9b74, element(0x4dbb, concat(element(0x53ab, idBytes(0x1c53bb6b)), element(0x53ac, positionBytes))))
+  }
+  const seekSize = options.seekHead === true ? seekHead(0).byteLength : 0
+  let offset = seekSize + info.byteLength + tracks.byteLength
+  const cuePoints = clusters.map((cluster, index) => {
+    const point = cuePoint(offset, index * 1000)
+    offset += cluster.byteLength
+    return point
+  })
+  const cues = element(0x1c53bb6b, concat(...cuePoints))
+  const seekPosition = options.invalidSeekPosition === true ? 0xfffffff0
+    : options.wrongSeekTarget === true ? seekSize : offset
+  return concat(header, element(0x18538067, concat(
+    ...(options.seekHead === true ? [seekHead(seekPosition)] : []), info, tracks, ...clusters, cues,
+  )))
 }

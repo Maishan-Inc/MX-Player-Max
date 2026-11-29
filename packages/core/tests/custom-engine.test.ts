@@ -10,7 +10,7 @@ import type {
   PlaybackSelection,
 } from '@mx-player-max/types'
 import { ErrorCodes } from '@mx-player-max/types'
-import type { ManagedVideoRenderer } from '@mx-player-max/renderers'
+import type { ManagedVideoRenderer, RendererEventHandler } from '@mx-player-max/renderers'
 import type { CustomMediaPipeline, CustomMediaPipelineOptions } from '../src/index'
 import { FakeDocument, FakeVideo } from './fake-video'
 import { createMedia, createReport, createSnapshot, fakeFrame } from './custom-fakes'
@@ -127,6 +127,68 @@ afterEach(() => {
 })
 
 describe('MediaEngine custom video integration', () => {
+  it.each([false, true])('discards a retained frame on renderer loss and respects pause during recovery (%s)', async (pauseDuringRecovery) => {
+    const callbacks = new Map<number, FrameRequestCallback>()
+    let id = 0
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { callbacks.set(++id, callback); return id })
+    vi.stubGlobal('cancelAnimationFrame', (key: number) => { callbacks.delete(key) })
+    const output = createFakeRenderer(), stale = fakeFrame(100_000), fresh = fakeFrame(5_000)
+    let notify!: RendererEventHandler
+    const engine = createMediaEngine({
+      createCustomPipeline: (options) => {
+        const pipeline = new FakeCustomPipeline(options)
+        pipeline.readVideoFrame.mockResolvedValueOnce({ frame: stale.frame, timestamp: 100_000, duration: 33_333, epoch: 0 })
+          .mockResolvedValueOnce({ frame: fresh.frame, timestamp: 5_000, duration: 33_333, epoch: 0 })
+        return pipeline as unknown as CustomMediaPipeline
+      },
+      createRenderer: (options) => { notify = options.onEvent!; return output },
+    })
+    const tick = async (): Promise<void> => {
+      const entries = [...callbacks]
+      if (!entries.length) throw new Error('Expected presentation callback')
+      for (const [key, callback] of entries) { callbacks.delete(key); callback(0) }
+      for (let micro = 0; micro < 6; micro++) await Promise.resolve()
+    }
+    try {
+      await engine.load({ target: { tagName: 'CANVAS', style: {} } as unknown as HTMLElement,
+        source: { kind: 'file', file: new Blob(['x']) as File }, intent: 'frame-access', autoplay: true })
+      await tick()
+      expect(output.render).not.toHaveBeenCalled()
+      const scheduledBeforeLoss = callbacks.size
+      notify({ type: 'state', kind: 'canvas2d', previous: 'ready', current: 'lost', reason: 'device-lost' })
+      expect(stale.close).toHaveBeenCalledOnce()
+      expect(callbacks.size).toBe(scheduledBeforeLoss - 1)
+      if (pauseDuringRecovery) engine.pause()
+      const otherCallbacks = callbacks.size
+      notify({ type: 'state', kind: 'canvas2d', previous: 'rebuilding', current: 'ready', reason: 'device-rebuilt' })
+      if (pauseDuringRecovery) {
+        expect(callbacks.size).toBe(otherCallbacks)
+        await engine.play()
+      }
+      await tick()
+      expect(output.render).toHaveBeenCalledExactlyOnceWith(fresh.frame)
+      expect(stale.close).toHaveBeenCalledOnce()
+    } finally { engine.close() }
+  })
+
+  it('clears the playback buffering snapshot on audio recovery without a user play request', async () => {
+    mocks.setAudio(true)
+    let custom!: FakeCustomPipeline
+    const engine = createMediaEngine({ createCustomPipeline: (options) => {
+      custom = new FakeCustomPipeline(options)
+      return custom as unknown as CustomMediaPipeline
+    } })
+    try {
+      await engine.load({ target: new FakeVideo() as unknown as HTMLElement,
+        source: { kind: 'file', file: new Blob(['x']) as File }, intent: 'frame-access', autoplay: true })
+      custom.options.callbacks.onEvent({ type: 'buffering', bufferedAhead: 0 })
+      expect(engine.playback).toMatchObject({ state: 'playing', paused: false, buffering: true })
+      custom.options.callbacks.onEvent({ type: 'playing' })
+      expect(engine.playback).toMatchObject({ state: 'playing', paused: false, buffering: false })
+      expect(custom.play).toHaveBeenCalledOnce()
+    } finally { engine.close() }
+  })
+
   it('reports custom preview capability only when a provider is configured', async () => {
     const createCustomPipeline = (options: CustomMediaPipelineOptions): CustomMediaPipeline => (
       new FakeCustomPipeline(options) as unknown as CustomMediaPipeline

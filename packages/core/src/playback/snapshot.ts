@@ -97,6 +97,7 @@ export function updatePlaybackSnapshot(
     tier: input.ai.tier,
     interpolation: Object.freeze({ ...input.ai.interpolation }),
     superResolution: Object.freeze({ ...input.ai.superResolution }),
+    ...(input.ai.diagnostics === undefined ? {} : { diagnostics: Object.freeze({ ...input.ai.diagnostics }) }),
   })
   const next = {
     ...previous,

@@ -1,4 +1,5 @@
 import { MXPlayer } from '@mx-player-max/sdk'
+import type { AudioClockSnapshot, CustomAudioStats, CustomVideoStats } from '@mx-player-max/types'
 import { PlaybackPerformanceTracker } from './performance-metrics'
 
 const SMOKE_SAMPLE = {
@@ -67,7 +68,21 @@ export interface PerformanceAcceptanceResult {
 }
 
 declare global {
-  interface Window { __performanceAcceptance?: PerformanceAcceptanceResult }
+  interface Window {
+    __performanceAcceptance?: PerformanceAcceptanceResult
+    __performanceAcceptanceProgress?: {
+      readonly activeDurationMs: number
+      readonly currentTimeMicros: number | null
+      readonly state: string
+      readonly buffering: boolean
+      readonly bufferedAheadMicros: number
+      readonly droppedFrames: number | null
+      readonly memoryBytes: number | null
+      readonly audioClock: AudioClockSnapshot | null
+      readonly audioStats: CustomAudioStats | null
+      readonly videoStats: CustomVideoStats | null
+    }
+  }
 }
 
 export async function runPerformanceAcceptance(mode: string): Promise<void> {
@@ -174,6 +189,13 @@ async function execute(scenario: 'smoke' | 'long-run-30m', host: HTMLElement): P
       const snapshot = player.playback
       if (snapshot.state === 'ended' || snapshot.state === 'error') throw codedError('PERFORMANCE_PLAYBACK_ENDED_EARLY', 'Playback stopped before the requested active duration')
       tracker.observePlayback(snapshot, performance.now())
+      window.__performanceAcceptanceProgress = {
+        activeDurationMs: tracker.activeDurationMs, currentTimeMicros: snapshot.currentTime,
+        state: snapshot.state, buffering: snapshot.buffering, bufferedAheadMicros: snapshot.bufferedAhead,
+        droppedFrames: (requestedBackend === 'native' ? player.nativeStats : player.rendererStats)?.droppedFrames ?? null,
+        memoryBytes: memory,
+        audioClock: player.audioClock, audioStats: player.customAudioStats, videoStats: player.customVideoStats,
+      }
       videoQueuePeak = Math.max(videoQueuePeak, player.customVideoStats?.queuedFrames ?? 0)
       pcmBufferedFramesPeak = Math.max(pcmBufferedFramesPeak, player.customAudioStats?.bufferedFrames ?? 0)
       await delay(200)
