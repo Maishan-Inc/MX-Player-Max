@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { Page } from '@playwright/test'
 
 /**
@@ -53,10 +54,10 @@ export interface WebCodecsRequirement {
  * `videoWidth` is part of the answer, not decoration: Chromium reaches `readyState 4` on the HEVC
  * sample while silently dropping the video track, and reports a zero width when it does.
  */
-export async function playsNatively(page: Page, sample: string): Promise<boolean> {
+export async function playsNatively(page: Page, sample: string, { verifyPlayback = false } = {}): Promise<boolean> {
   const url = `/quality-media/${sample}`
-  await page.goto('/', { waitUntil: 'domcontentloaded' })
-  const outcome = await page.evaluate(async ([target, timeoutMs]) => {
+  if (page.url() === 'about:blank') await page.goto('/', { waitUntil: 'domcontentloaded' })
+  const outcome = await page.evaluate(async ([target, timeoutMs, verifyPlayback]) => {
     // The range keeps the transfer to a byte where the browser forwards the header, but the answer
     // only has to say that bytes exist -- the Range contract itself has a case of its own.
     const response = await fetch(target, { headers: { Range: 'bytes=0-0' } })
@@ -76,12 +77,34 @@ export async function playsNatively(page: Page, sample: string): Promise<boolean
         element.addEventListener('error', () => settle(false), { once: true })
         element.load()
       })
-      return { status: response.status, bytes, served, decoded: loaded && element.videoWidth > 0 && element.videoHeight > 0 }
+      let decoded = loaded && element.error === null && element.videoWidth > 0 && element.videoHeight > 0
+      // Some decoders expose AV1 dimensions, then error on the next frame. Exercise
+      // playback independently before using the native AV1 fixture as evidence.
+      if (decoded && verifyPlayback) {
+        element.playsInline = true
+        document.body.append(element)
+        decoded = await new Promise<boolean>((resolve, reject) => {
+          const timer = setTimeout(() => settle(false), timeoutMs)
+          const settle = (value: boolean): void => { clearTimeout(timer); resolve(value) }
+          element.ontimeupdate = () => {
+            if (!element.paused && element.currentTime >= 0.2) settle(!element.error && element.videoWidth > 0 && element.videoHeight > 0)
+          }
+          element.onerror = () => settle(false)
+          void element.play().catch((cause: unknown) => {
+            if (element.error || (cause instanceof DOMException && cause.name === 'NotSupportedError')) settle(false)
+            else { clearTimeout(timer); reject(cause) }
+          })
+        })
+      }
+      return { status: response.status, bytes, served, decoded }
     } finally {
+      element.ontimeupdate = null
+      element.onerror = null
       element.removeAttribute('src')
       element.load()
+      element.remove()
     }
-  }, [url, NATIVE_PROBE_TIMEOUT_MS] as const)
+  }, [url, NATIVE_PROBE_TIMEOUT_MS, verifyPlayback] as const)
   if (!outcome.served) {
     throw new Error(`Corpus fixture is not served: GET ${url} answered ${outcome.status} with ${outcome.bytes} bytes`)
   }
@@ -90,12 +113,11 @@ export async function playsNatively(page: Page, sample: string): Promise<boolean
 
 /**
  * Whether the browser's own WebCodecs implementation accepts the codecs a custom-pipeline case
- * needs. The API being absent entirely counts as a no: Playwright's WebKit ships no `VideoDecoder`
- * at all, so every custom route there is a browser gap rather than an engine defect.
+ * needs. WebCodecs availability varies with both the port and the installed media plugins.
  */
 export async function decodesWithWebCodecs(page: Page, requirement: WebCodecsRequirement): Promise<boolean> {
-  await page.goto('/', { waitUntil: 'domcontentloaded' })
-  return page.evaluate(async ({ video, audio }: WebCodecsRequirement) => {
+  if (page.url() === 'about:blank') await page.goto('/', { waitUntil: 'domcontentloaded' })
+  const supported = await page.evaluate(async ({ video, audio }: WebCodecsRequirement) => {
     if (typeof VideoDecoder === 'undefined') return false
     try {
       if ((await VideoDecoder.isConfigSupported({ codec: video, codedWidth: 320, codedHeight: 180 })).supported !== true) return false
@@ -106,21 +128,60 @@ export async function decodesWithWebCodecs(page: Page, requirement: WebCodecsReq
       return (await AudioDecoder.isConfigSupported({ codec: audio, sampleRate: 48_000, numberOfChannels: 2 })).supported === true
     } catch { return false }
   }, requirement)
+  if (!supported || requirement.video !== 'av01.0.00M.08') return supported
+  return decodesCorpusAv1(page)
+}
+
+/** The MP4 and Matroska fixtures share this keyframe and following delta frame. ffprobe
+ * supplies the MP4 ranges and digests independently of the demuxer under test. */
+async function decodesCorpusAv1(page: Page): Promise<boolean> {
+  const references = [
+    { range: '4374-8517', type: 'key', timestamp: 0, hash: 'e2a6bb19646bba5a8c8a5309143b6cd6997fd203abeb54920d2c406487f8b3cb' },
+    { range: '9050-18844', type: 'delta', timestamp: 33_333, hash: 'c069af7bae1d86e36c93afa07e63db74453500fa25227930e5c43fc446b768f5' },
+  ] as const
+  const packets = await Promise.all(references.map(async ({ range, type, timestamp, hash }) => {
+    const response = await page.request.get('/quality-media/mp4-av1-main-8bit-aac.mp4', { headers: { Range: `bytes=${range}` } })
+    const packet = await response.body()
+    if (response.status() !== 206 || createHash('sha256').update(packet).digest('hex') !== hash) {
+      throw new Error(`AV1 reference packet ${range} missing or changed`)
+    }
+    return { type, timestamp, bytes: [...packet] }
+  }))
+  return page.evaluate(async samples => {
+    let frames = 0
+    const decoder = new VideoDecoder({
+      output(frame) { if (frame.displayWidth === 320 && frame.displayHeight === 180) frames++; frame.close() },
+      error() { /* A decoder error also rejects the outstanding flush. */ },
+    })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      decoder.configure({ codec: 'av01.0.00M.08', codedWidth: 320, codedHeight: 180 })
+      for (const { type, timestamp, bytes } of samples) decoder.decode(new EncodedVideoChunk({ type, timestamp, data: new Uint8Array(bytes) }))
+      await Promise.race([decoder.flush(), new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('AV1 reference decoder did not flush')), 15_000)
+      })])
+      return frames === samples.length
+    } catch (cause) {
+      if (cause instanceof DOMException && ['DataError', 'EncodingError', 'NotSupportedError'].includes(cause.name)) return false
+      throw cause
+    } finally {
+      clearTimeout(timer)
+      if (decoder.state !== 'closed') decoder.close()
+    }
+  }, packets)
 }
 
 /**
  * Whether the browser implements WebCodecs at all, as opposed to accepting a particular codec.
  *
- * Three kinds of case need this rather than a codec probe. The WASM fallback cases need it because
+ * The WASM fallback cases need this rather than a codec probe because
  * libvpx decodes into linear memory and then wraps the planes in a `VideoFrame`, and because that
  * fallback only ranks once a WebCodecs candidate has been built and rejected -- which is the thing
  * those cases assert; that covers the `wasm-vp8` mode here and both cases in
- * `packages/ui/tests/playwright/wasm-decoder.spec.ts`. The HEVC refusal case needs it because a
- * browser with no WebCodecs refuses HEVC for a reason that has nothing to do with the engine's own
- * codec scope, so the case would be asserting a coincidence.
+ * `packages/ui/tests/playwright/wasm-decoder.spec.ts`.
  */
 export async function hasWebCodecs(page: Page): Promise<boolean> {
-  await page.goto('/', { waitUntil: 'domcontentloaded' })
+  if (page.url() === 'about:blank') await page.goto('/', { waitUntil: 'domcontentloaded' })
   return page.evaluate(() => typeof VideoDecoder !== 'undefined'
     && typeof AudioDecoder !== 'undefined'
     && typeof VideoFrame !== 'undefined')
@@ -137,12 +198,12 @@ export async function hasWebCodecs(page: Page): Promise<boolean> {
  * inside 25 s in three consecutive launches, with nothing observable changing in between. Since the
  * failing mode never settles at all, a longer bound buys no accuracy and only costs the run time.
  *
- * Playwright's WebKit has no `AudioContext` constructor at all -- not even the `webkit`-prefixed
+ * Some WebKit ports have no `AudioContext` constructor at all -- not even the `webkit`-prefixed
  * one -- so the construction is inside the guard. It used to sit outside, and the resulting
  * `ReferenceError` escaped the evaluate and failed four cases instead of skipping them.
  */
 export async function rendersAudio(page: Page): Promise<boolean> {
-  await page.goto('/', { waitUntil: 'domcontentloaded' })
+  if (page.url() === 'about:blank') await page.goto('/', { waitUntil: 'domcontentloaded' })
   return page.evaluate(async (timeoutMs) => {
     if (typeof AudioContext === 'undefined') return false
     let context: AudioContext

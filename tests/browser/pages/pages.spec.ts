@@ -7,7 +7,7 @@ test('serves the Demo and publishable Browser SDK from a repository subpath', as
 
   await expect(page.locator('.player-stage')).toBeVisible()
   await expect(page.locator('.mxp-player-ui')).toBeVisible()
-  await expect(page.locator('.runtime-status')).toContainText(`MX Player Max ${expectedVersion}`)
+  await expect(page.locator('.landing-build')).toHaveText(`MX Player Max ${expectedVersion}`)
   await expect(page.getByRole('link', { name: 'Repository' })).toHaveAttribute(
     'href',
     'https://github.com/Maishan-Inc/MX-Player-Max',

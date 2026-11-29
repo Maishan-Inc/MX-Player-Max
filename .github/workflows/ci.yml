@@ -30,4 +30,12 @@ jobs:
       - run: pnpm verify:packages
       - run: pnpm test:release
       - run: pnpm exec playwright install --with-deps chromium firefox webkit
-      - run: pnpm test:browser
+      - id: browser
+        run: pnpm test:browser
+      - name: Upload Playwright failure diagnostics
+        if: failure() && steps.browser.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-diagnostics
+          path: test-results/
+          retention-days: 7

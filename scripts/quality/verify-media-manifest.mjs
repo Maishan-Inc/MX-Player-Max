@@ -37,8 +37,8 @@ for (const sample of manifest.samples) {
   if (!sample.video?.codec || !sample.video?.profile || (sample.audio !== null && !sample.audio?.codec)) failures.push(`${sample.id}: codec metadata incomplete`)
   if (!Array.isArray(sample.expectedPaths)) failures.push(`${sample.id}: expectedPaths missing`)
   /**
-   * An empty `expectedPaths` is a real finding rather than an omission — HEVC has no route in any
-   * browser measured — but it has to say why, or it is indistinguishable from a sample nobody
+   * An empty `expectedPaths` can be a real finding rather than an omission,
+   * but it has to say why, or it is indistinguishable from a sample nobody
    * finished describing.
    */
   else if (sample.expectedPaths.length === 0 && typeof sample.noRouteReason !== 'string') {

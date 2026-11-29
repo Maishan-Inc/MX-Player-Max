@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ErrorCodes, type DemuxPacket } from '@mx-player-max/types'
 import {
   AudioDecoderAdapter,
@@ -32,6 +32,18 @@ function setup() {
   return { adapter, runtimes, callbackSets, onData, onError, onDequeue, onSkippedPacket, chunkFactory }
 }
 
+// Let the fake runtime deliver raw PCM; unlike a browser, Node has no AudioData constructor.
+function rawOpus(frames = 960, channels = 1): AudioData {
+  vi.stubGlobal('AudioData', class { constructor(readonly init: AudioDataInit) {} })
+  return {
+    sampleRate: 48_000, numberOfFrames: frames, numberOfChannels: channels, timestamp: 0, close: vi.fn(),
+    copyTo(target: Float32Array, { planeIndex, frameOffset = 0 }: AudioDataCopyToOptions) {
+      for (let i = 0; i < target.length; i++) target[i] = planeIndex * frames + frameOffset + i
+    },
+  } as unknown as AudioData
+}
+afterEach(() => vi.unstubAllGlobals())
+
 describe('AudioDecoderAdapter', () => {
   it('releases fully skipped preroll packets only after the decoder accepts them', async () => {
     const h = setup(), header = new Uint8Array(19)
@@ -43,8 +55,10 @@ describe('AudioDecoderAdapter', () => {
     expect(h.onSkippedPacket).not.toHaveBeenCalled()
     h.adapter.decode(value, 2); h.adapter.decode(value, 2); h.adapter.decode(value, 2)
     expect(h.onSkippedPacket.mock.calls).toEqual([[2], [2]])
-    const data = { numberOfFrames: 880, sampleRate: 48_000, close: vi.fn() } as unknown as AudioData
-    h.callbackSets[0]?.output(data)
+    const outputs = [rawOpus(), rawOpus(), rawOpus()]
+    for (const output of outputs) h.callbackSets[0]?.output(output)
+    for (const output of outputs) expect(output.close).toHaveBeenCalledOnce()
+    expect(h.onData.mock.calls[0]?.[0].init.numberOfFrames).toBe(880)
     expect(h.onData).toHaveBeenCalledOnce()
     expect(h.onSkippedPacket).toHaveBeenCalledTimes(2)
     await h.adapter.flush(2)
@@ -57,9 +71,9 @@ describe('AudioDecoderAdapter', () => {
     const value = { ...packet(), duration: null, data: Uint8Array.of(0xf8, 0) }
     expect(() => h.adapter.decode(value, 0)).toThrowError(expect.objectContaining({ code: ErrorCodes.WEBCODECS_AUDIO_DECODE_FAILED }))
     h.adapter.decode({ ...value, timestamp: 100_000 }, 0)
-    const data = { numberOfFrames: 648, sampleRate: 48_000, close: vi.fn() } as unknown as AudioData
+    const data = rawOpus()
     h.callbackSets[0]?.output(data)
-    expect(h.onData).toHaveBeenCalledWith(data, 0, 100_000)
+    expect(h.onData).toHaveBeenCalledWith(expect.objectContaining({ init: expect.objectContaining({ numberOfFrames: 648 }) }), 0, 100_000)
     await expect(h.adapter.flush(0)).resolves.toBeUndefined()
   })
 
@@ -70,11 +84,42 @@ describe('AudioDecoderAdapter', () => {
     await h.adapter.configure({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 1, description: header }, true, 3)
     h.adapter.decode({ ...packet(), timestamp: 7_000, duration: null, data: Uint8Array.of(0xf8, 0) }, 3)
     h.adapter.decode({ ...packet(), timestamp: 28_000, duration: null, data: Uint8Array.of(0xf8, 0) }, 3)
-    const first = { numberOfFrames: 648, sampleRate: 48_000, timestamp: 7_000, close: vi.fn() } as unknown as AudioData
+    const first = rawOpus()
     const second = { numberOfFrames: 960, sampleRate: 48_000, timestamp: 20_500, close: vi.fn() } as unknown as AudioData
     h.callbackSets[0]?.output(first); h.callbackSets[0]?.output(second)
-    expect(h.onData.mock.calls).toEqual([[first, 3, 7_000], [second, 3, 28_000]])
+    expect(h.onData.mock.calls).toEqual([[expect.objectContaining({ init: expect.objectContaining({ numberOfFrames: 648 }) }), 3, 7_000], [second, 3, 28_000]])
     expect(h.onError).not.toHaveBeenCalled()
+  })
+
+  it('applies OpusHead pre-skip exactly once without mutating the probed header or mixing stereo planes', async () => {
+    const h = setup(), bytes = new Uint8Array(27), header = bytes.subarray(4, 23)
+    header.set([79, 112, 117, 115, 72, 101, 97, 100, 1, 2, 56, 1])
+    await h.adapter.configure({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 2, description: header }, true, 0)
+    const configured = h.runtimes[0]!.configure.mock.calls[0]![0]
+    expect(Array.from(new Uint8Array(configured.description as ArrayBuffer))).toEqual([...header.slice(0, 10), 0, 0, ...header.slice(12)])
+    expect([...header.slice(10, 12)]).toEqual([56, 1])
+    h.adapter.decode({ ...packet(), data: Uint8Array.of(0xf8, 0) }, 0)
+    const input = rawOpus(960, 2)
+    h.callbackSets[0]?.output(input)
+    const { numberOfFrames, data } = h.onData.mock.calls[0]![0].init
+    expect(numberOfFrames).toBe(648)
+    expect([data[0], data[647], data[648], data[1295]]).toEqual([312, 959, 1272, 1919])
+    expect(input.close).toHaveBeenCalledOnce()
+    await h.adapter.flush(0)
+  })
+
+  it('acknowledges preroll that rounds up to the whole packet at a lower PCM rate', async () => {
+    const h = setup(), header = new Uint8Array(19)
+    header.set([79, 112, 117, 115, 72, 101, 97, 100, 1, 1, 119, 0])
+    await h.adapter.configure({ codec: 'opus', sampleRate: 24_000, numberOfChannels: 1, description: header }, true, 1)
+    h.adapter.decode({ ...packet(), data: Uint8Array.of(0x80, 0) }, 1) // 120 samples at 48 kHz
+    const data = { sampleRate: 24_000, numberOfFrames: 60, numberOfChannels: 1, close: vi.fn() } as unknown as AudioData
+    h.callbackSets[0]?.output(data)
+    expect(data.close).toHaveBeenCalledOnce()
+    expect(h.onSkippedPacket.mock.calls).toEqual([[1]])
+    expect(h.onData).not.toHaveBeenCalled()
+    expect(h.onError).not.toHaveBeenCalled()
+    await h.adapter.flush(1)
   })
 
   it('bounds Opus timing reservations and rejects unexpected output instead of assigning another packet timestamp', async () => {

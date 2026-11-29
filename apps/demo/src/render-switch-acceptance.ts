@@ -37,16 +37,16 @@ const CAPABILITY_CODES = new Set([
   'STRATEGY_NO_VIABLE_BACKEND',
 ])
 
-export async function runRenderSwitchAcceptance(): Promise<void> {
-  const root = document.getElementById('root')
-  if (!root) throw new Error('RENDER_SWITCH_ROOT_MISSING')
-  root.innerHTML = '<main><button id="switch-start" type="button">Start render switch</button><div id="switch-host" style="width:320px;height:180px"></div></main>'
+function bindStartButton(): void {
   const button = document.getElementById('switch-start')
   const host = document.getElementById('switch-host')
   if (!(button instanceof HTMLButtonElement) || !(host instanceof HTMLElement)) throw new Error('RENDER_SWITCH_TARGET_MISSING')
+  button.disabled = false
   document.body.dataset.status = 'waiting'
   button.addEventListener('click', () => { void execute(host) }, { once: true })
 }
+
+bindStartButton()
 
 async function execute(host: HTMLElement): Promise<void> {
   document.body.dataset.status = 'running'

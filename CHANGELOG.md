@@ -18,6 +18,8 @@ RIFE 提交资源复用（2026-11-28）：默认在完整图中复用固定节�
 
 ## Unreleased
 
+- 修复 Pages 验收把开发状态当作构建版本的问题。修正 Opus 前导样本裁剪，保留包级帧数和来源时间戳校验；浏览器回归独立验证 HEVC 原生画面、VP9 profile 和 AV1 实际解码能力，不再把一种运行环境的结果当成通用能力表。
+
 - 修复全新检出时 `pnpm test:quality` 的三处 `ENOENT`：AI 报告和构建标识测试自行创建并清理各自的临时目录，不再依赖 Chrome 测试先运行。
 
 - RT4KSR x2 已折叠模型的五个卷积共享相邻像素的采样；保留低层逐像素 `deployConvolution: 'reference'` 对照。输出精度、模型和播放器预算不变。[实测及未达标边界](docs/development/sr-deploy-spatial-pair-v8.md)。

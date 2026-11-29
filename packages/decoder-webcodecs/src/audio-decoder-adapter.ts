@@ -5,6 +5,8 @@ import { createEncodedAudioChunk } from './encoded-audio-chunk'
 import { createWebCodecsError, WebCodecsError } from './errors'
 import { browserEncodedAudioChunkFactory, createBrowserAudioDecoderRuntime } from './runtime-adapter'
 
+interface OpusTiming { timestamp: number; frames: number; skip: number }
+
 export class AudioDecoderAdapter implements AudioDecoderAdapterLike {
   readonly #callbacks: AudioDecoderAdapterOptions['callbacks']
   readonly #chunkFactory: NonNullable<AudioDecoderAdapterOptions['chunkFactory']>
@@ -16,7 +18,7 @@ export class AudioDecoderAdapter implements AudioDecoderAdapterLike {
   #closed = false
   #opus = false
   #opusPreSkip = 0
-  readonly #opusTimings: Array<{ timestamp: number; frames: number }> = []
+  readonly #opusTimings: OpusTiming[] = []
 
   constructor(options: AudioDecoderAdapterOptions) {
     this.#callbacks = options.callbacks
@@ -38,9 +40,16 @@ export class AudioDecoderAdapter implements AudioDecoderAdapterLike {
     this.#configured = false
     this.#opusTimings.length = 0
     this.#opus = config.codec.toLowerCase() === 'opus'
-    this.#opusPreSkip = this.#opus ? opusPreSkip(config.description) : 0
+    const header = this.#opus ? opusHeader(config.description) : null
+    this.#opusPreSkip = header ? (header[10]! | (header[11]! << 8)) : 0
     try {
-      this.#runtime.configure(config)
+      // Apply pre-skip ourselves. Some runtimes discard these samples, others deliver
+      // the full Opus packet. Never ask both layers to discard them.
+      if (header && this.#opusPreSkip > 0) {
+        const copy = header.slice()
+        copy.fill(0, 10, 12)
+        this.#runtime.configure({ ...config, description: copy.buffer })
+      } else this.#runtime.configure(config)
       this.#configured = true
     } catch (cause) {
       throw createWebCodecsError(ErrorCodes.WEBCODECS_AUDIO_CONFIGURE_FAILED, 'AudioDecoder configuration failed', true, cause)
@@ -51,20 +60,18 @@ export class AudioDecoderAdapter implements AudioDecoderAdapterLike {
     this.#ensureActive(epoch, 'decode')
     const chunk = createEncodedAudioChunk(packet, this.#chunkFactory)
     const previousSkip = this.#opusPreSkip
-    let timing: { timestamp: number; frames: number } | null = null
+    let timing: OpusTiming | null = null
     if (this.#opus) {
       if (this.#opusTimings.length >= 1024) throw opusTimingError('Opus timing reservations exceeded their bounded capacity')
       const frames = opusPacketFrames(packet.data)
       const skip = Math.min(frames, this.#opusPreSkip)
       this.#opusPreSkip -= skip
-      if (frames > skip) {
-        timing = { timestamp: packet.timestamp, frames: frames - skip }
-        this.#opusTimings.push(timing)
-      }
+      timing = { timestamp: packet.timestamp, frames, skip }
+      this.#opusTimings.push(timing)
     }
     try {
       this.#runtime.decode(chunk)
-      if (this.#opus && timing === null) this.#callbacks.onSkippedPacket?.(epoch)
+      if (timing && timing.frames === timing.skip) this.#callbacks.onSkippedPacket?.(epoch)
     } catch (cause) {
       if (timing) {
         const index = this.#opusTimings.indexOf(timing)
@@ -119,13 +126,22 @@ export class AudioDecoderAdapter implements AudioDecoderAdapterLike {
         if (this.#closed || generation !== this.#generation) safeClose(data)
         else if (this.#opus) {
           const timing = this.#opusTimings.shift()
-          // Opus registration maps a chunk to one packet. Validate its decoded
-          // sample count, including OpusHead pre-skip, before assigning provenance.
-          // Do not silently attach a different packet timestamp to unexpected output.
+          // Validate the full packet, even when all its samples are preroll.
           if (!timing || data.numberOfFrames * 48_000 / data.sampleRate !== timing.frames) {
             safeClose(data)
             this.#callbacks.onError(createWebCodecsError(ErrorCodes.WEBCODECS_AUDIO_DATA_INVALID, 'Opus output sample count does not match its source packet', false), this.#epoch)
-          } else this.#callbacks.onData(data, this.#epoch, timing.timestamp)
+          } else if (timing.skip === timing.frames) safeClose(data)
+          else if (timing.skip === 0) this.#callbacks.onData(data, this.#epoch, timing.timestamp)
+          else {
+            let trimmed: AudioData | null
+            try { trimmed = trimOpusPreroll(data, timing) }
+            catch (cause) {
+              this.#callbacks.onError(createWebCodecsError(ErrorCodes.WEBCODECS_AUDIO_DATA_INVALID, 'Invalid Opus preroll output', false, cause), this.#epoch)
+              return
+            } finally { safeClose(data) }
+            if (trimmed) this.#callbacks.onData(trimmed, this.#epoch, timing.timestamp)
+            else this.#callbacks.onSkippedPacket?.(this.#epoch)
+          }
         } else this.#callbacks.onData(data, this.#epoch)
       },
       error: (cause) => {
@@ -149,14 +165,27 @@ export class AudioDecoderAdapter implements AudioDecoderAdapterLike {
   }
 }
 
-function opusPreSkip(description: AudioDecoderConfig['description']): number {
-  if (description === undefined) return 0
+function opusHeader(description: AudioDecoderConfig['description']): Uint8Array | null {
+  if (description === undefined) return null
   const bytes = ArrayBuffer.isView(description)
     ? new Uint8Array(description.buffer, description.byteOffset, description.byteLength)
     : new Uint8Array(description)
   const signature = [79, 112, 117, 115, 72, 101, 97, 100]
-  if (bytes.length < 19 || !signature.every((value, index) => bytes[index] === value)) return 0
-  return (bytes[10] ?? 0) | ((bytes[11] ?? 0) << 8)
+  return bytes.length >= 19 && signature.every((value, index) => bytes[index] === value) ? bytes : null
+}
+
+/** Only the single packet straddling the pre-skip boundary needs a copy. */
+function trimOpusPreroll(data: AudioData, timing: OpusTiming): AudioData | null {
+  const channels = data.numberOfChannels
+  const offset = Math.ceil(timing.skip * data.sampleRate / 48_000)
+  const frames = data.numberOfFrames - offset
+  if (frames === 0) return null // Remaining preroll rounds up to the entire packet at this sample rate.
+  if (!positiveInteger(frames) || !positiveInteger(channels) || channels > 2 || data.sampleRate > 48_000) throw new RangeError('Invalid Opus PCM dimensions')
+  const pcm = new Float32Array(channels * frames)
+  for (let planeIndex = 0; planeIndex < channels; planeIndex++) {
+    data.copyTo(pcm.subarray(planeIndex * frames, (planeIndex + 1) * frames), { planeIndex, frameOffset: offset, frameCount: frames, format: 'f32-planar' })
+  }
+  return new AudioData({ format: 'f32-planar', data: pcm, sampleRate: data.sampleRate, numberOfChannels: channels, numberOfFrames: frames, timestamp: timing.timestamp })
 }
 
 /** RFC 6716 section 3: Opus TOC duration and packet frame count, in 48 kHz samples. */

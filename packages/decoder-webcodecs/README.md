@@ -8,7 +8,7 @@ Audio 配置只能来自 capability report 的 `query.audio`、对应 `TrackInfo
 
 `AudioDecoderRuntime` 可注入测试 fake。`AudioDecoderAdapter` 保证 epoch/generation：reset 后旧 `AudioData` 立即 close/忽略，必须重新 configure；同步 configure/decode、error/dequeue、nullable duration、flush/reset/close 都映射稳定错误码。encoded chunk 直接使用 DemuxPacket 的 Uint8Array view，不持有已 detach backing buffer。
 
-Opus 的 `onData(data, epoch, sourceTimestamp)` 保留压缩包来源时间戳，供PCM对齐使用；Chrome实测会将后续Opus输出时间戳改为连续样本时间线。adapter按RFC 6716 TOC校验包时长和帧数，计入OpusHead pre-skip，并用有界元数据队列核对输出样本数；不符合对应关系时关闭AudioData并返回 `WEBCODECS_AUDIO_DATA_INVALID`。其他codec保留原有回调。reset/close清除旧时间戳预约。
+Opus 的 `onData(data, epoch, sourceTimestamp)` 保留压缩包来源时间戳，供PCM对齐使用；Chrome实测会将后续Opus输出时间戳改为连续样本时间线。adapter按RFC 6716 TOC校验包时长和帧数，在传给浏览器的 OpusHead 副本中将 pre-skip 清零，用有界队列校验每个完整包的输出样本数，并在适配器中准确丢弃前导样本（只复制跨裁剪边界的包），避免不同解码实现漏裁或重复裁剪；不符合对应关系时关闭AudioData并返回 `WEBCODECS_AUDIO_DATA_INVALID`。其他codec保留原有回调。reset/close清除旧时间戳预约。
 
 ## 配置规则
 

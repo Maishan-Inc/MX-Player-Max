@@ -19,9 +19,11 @@ test.describe('runtime render-mode switching', () => {
      * Both sides of the switch need their own capability, and the case skips on the browser rather
      * than on the acceptance result: a browser with neither route reports the same
      * `STRATEGY_ALL_CANDIDATES_FAILED` that a broken switch would, so forgiving that code would let
-     * a regression skip instead of turning red. Playwright WebKit is the case in point -- it plays
-     * no WebM at all and ships no `VideoDecoder`.
+     * a regression skip instead of turning red. Probe in the prepared harness document so the
+     * user gesture targets the same document and does not race a second navigation.
      */
+    await page.goto('/render-switch.html', { waitUntil: 'load' })
+    await expect(page.locator('#switch-start')).toBeEnabled()
     test.skip(!await playsNatively(page, SAMPLE), `Native VP8 unavailable in ${test.info().project.name}`)
     test.skip(!await decodesWithWebCodecs(page, { video: 'vp8' }), `WebCodecs VP8 unavailable in ${test.info().project.name}`)
     const result = await runSwitch(page)
@@ -51,7 +53,6 @@ test.describe('runtime render-mode switching', () => {
 })
 
 async function runSwitch(page: Page): Promise<RenderSwitchResult> {
-  await page.goto('/?renderSwitch=native-to-custom', { waitUntil: 'domcontentloaded' })
   await page.locator('#switch-start').click({ noWaitAfter: true })
   await page.waitForFunction(() => /^(passed|failed|unsupported)$/.test(document.body.dataset.status ?? ''), undefined, { timeout: 120_000 })
   const result = await page.evaluate(() => (window as typeof window & { __renderSwitch?: RenderSwitchResult }).__renderSwitch)

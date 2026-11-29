@@ -147,10 +147,7 @@ test.describe('real media SDK paths', () => {
    * and so published a bare codec id with no configuration record. These cases are the evidence
    * behind the routes the corpus claims, and they are what would catch that offset again.
    *
-   * Each of them asserts both routes in one body, so both probes have to answer yes before it runs.
-   * The WebCodecs probe goes first because it is instant and deterministic, while a native probe
-   * against the H.264 MP4 in Playwright WebKit either loads in about 6 s or never loads at all --
-   * a browser this case has nothing to say about, since it has no WebCodecs either way.
+   * Native AV1 and WebCodecs AV1 are independent: the two routes need not use the same decoder.
    */
   test('plays H.264/AAC in MP4 on both paths with the codec string read from avcC', async ({ page }) => {
     test.skip(!await decodesWithWebCodecs(page, { video: 'avc1.42C01E', audio: 'mp4a.40.2' }), `WebCodecs H.264/AAC unavailable in ${test.info().project.name}`)
@@ -177,14 +174,16 @@ test.describe('real media SDK paths', () => {
    * `av01.P.LLT.DD` derived from the `av1C` record. The level in this sample's record is 0, which is
    * why the string is `av01.0.00M.08` rather than the more commonly seen `av01.0.04M.08`.
    */
-  test('plays AV1/AAC in MP4 on both paths with the codec string read from av1C', async ({ page }) => {
-    test.skip(!await decodesWithWebCodecs(page, { video: 'av01.0.00M.08', audio: 'mp4a.40.2' }), `WebCodecs AV1 unavailable in ${test.info().project.name}`)
-    test.skip(!await playsNatively(page, 'mp4-av1-main-8bit-aac.mp4'), `Native AV1 unavailable in ${test.info().project.name}`)
+  test('plays native AV1/AAC in MP4 with the codec string read from av1C', async ({ page }) => {
+    test.skip(!await playsNatively(page, 'mp4-av1-main-8bit-aac.mp4', { verifyPlayback: true }), `Native AV1 unavailable in ${test.info().project.name}`)
     const native = await runAcceptance(page, 'av1-native')
     expect(native).toMatchObject({ status: 'passed', mode: 'av1-native', backend: 'html-video', surface: 'video', errorCode: null, videoCodec: 'av01.0.00M.08' })
     expect(native.nonEmptyPixels).toBeGreaterThan(100)
     expect(native.stateTransitions).toEqual(expect.arrayContaining(['playing', 'paused', 'ended']))
+  })
 
+  test('plays AV1/AAC in MP4 on the custom path when WebCodecs decodes the reference keyframe', async ({ page }) => {
+    test.skip(!await decodesWithWebCodecs(page, { video: 'av01.0.00M.08', audio: 'mp4a.40.2' }), `WebCodecs AV1/AAC unavailable in ${test.info().project.name}`)
     test.skip(!await rendersAudio(page), `Audio rendering unavailable in ${test.info().project.name}`)
     const custom = await runAcceptance(page, 'av1')
     expect(custom).toMatchObject({ status: 'passed', mode: 'av1', backend: 'webcodecs', renderer: 'canvas2d', surface: 'canvas', errorCode: null, engineErrorCode: null, videoCodec: 'av01.0.00M.08' })
@@ -233,64 +232,24 @@ test.describe('real media SDK paths', () => {
     expect(result.stateTransitions).toEqual(expect.arrayContaining(['playing', 'ended']))
   })
 
-  /**
-   * HEVC is the one sample with no route at all, and the corpus now says so with an empty
-   * `expectedPaths`. The engine keeps HEVC outside its WebCodecs scope on purpose and derives no
-   * RFC 6381 string for it, so the demuxer publishes a bare `hvc1` that Chromium and Firefox reject
-   * outright from `canPlayType`.
-   *
-   * That bare id is load-bearing rather than incidental. Both browsers mishandle this file when
-   * given a full string: Chromium reports readyState 4 and advances the audio track while silently
-   * dropping the video, and Firefox answers `probably` for `hvc1.2.4.L120.B0` and then fails with
-   * MEDIA_ERR_DECODE. A per-browser `expectedPaths` would have encoded Firefox's claim as a route,
-   * so the manifest records the measurement in `noRouteReason` instead and this case pins that
-   * every path refuses the file cleanly, in whichever browser runs it.
-   *
-   * Nothing here needs a codec to work -- refusing is the whole behaviour -- but it does need a
-   * browser that has WebCodecs, so that the engine's own codec scope is what withholds HEVC.
-   * Playwright WebKit has none, so its refusal says nothing about that scope, and its media element
-   * does not settle deterministically on a file it cannot play: this same fixture came back
-   * `MEDIA_ERR_SRC_NOT_SUPPORTED` in one run and never settled in the next, which the engine reports
-   * as `NATIVE_METADATA_TIMEOUT`. No assertion about which refusal arrives is stable there.
-   */
-  test('refuses HEVC on every path instead of playing it silently', async ({ page }) => {
-    test.skip(!await hasWebCodecs(page), `WebCodecs unavailable in ${test.info().project.name}`)
-    for (const mode of ['hevc-native', 'hevc'] as const) {
-      const result = await runAcceptance(page, mode)
-      expect(result).toMatchObject({ status: 'unsupported', mode, videoCodec: 'hvc1' })
-      expect(result.nonEmptyPixels).toBe(0)
-      expect(result.presentedFrames).toBe(0)
-      expect(result.errorCode).toBe(mode === 'hevc-native' ? 'NATIVE_NOT_SUPPORTED' : 'STRATEGY_NO_VIABLE_BACKEND')
+  test('plays native HEVC only when the fixture produces video; custom HEVC stays out of scope', async ({ page }) => {
+    const canPlay = await playsNatively(page, 'mp4-hevc-main10-10bit-aac.mp4')
+    const native = await runAcceptance(page, 'hevc-native')
+    if (canPlay) {
+      expect(native).toMatchObject({ status: 'passed', mode: 'hevc-native', backend: 'html-video', surface: 'video', videoCodec: 'hvc1', errorCode: null })
+      expect(native.nonEmptyPixels).toBeGreaterThan(100)
+      expect(native.stateTransitions).toContain('ended')
+    } else {
+      expect(native).toMatchObject({ status: 'unsupported', videoCodec: 'hvc1', errorCode: 'NATIVE_NOT_SUPPORTED', nonEmptyPixels: 0, presentedFrames: 0 })
     }
+    const custom = await runAcceptance(page, 'hevc')
+    expect(custom).toMatchObject({ status: 'unsupported', mode: 'hevc', videoCodec: 'hvc1', errorCode: 'STRATEGY_NO_VIABLE_BACKEND', nonEmptyPixels: 0, presentedFrames: 0 })
   })
 
-  /**
-   * A bare `vp09` is what VP9 track metadata yields on its own, and neither WebCodecs nor
-   * `canPlayType` accepts it — so this pins the browser fact that forces the demuxer to derive a
-   * full `vp09.PP.LL.DD` string from the keyframe header.
-   */
-  test('rejects a bare VP9 codec string and accepts the derived one', async ({ page }) => {
-    await page.goto('/', { waitUntil: 'domcontentloaded' })
-    const support = await page.evaluate(async () => {
-      const probe = async (codec: string): Promise<boolean> => {
-        try { return (await VideoDecoder.isConfigSupported({ codec, codedWidth: 320, codedHeight: 180 })).supported === true } catch { return false }
-      }
-      const element = document.createElement('video')
-      return {
-        bare: await probe('vp09'),
-        profile0: await probe('vp09.00.11.08'),
-        profile2: await probe('vp09.02.11.10'),
-        vp8: await probe('vp8'),
-        bareContentType: element.canPlayType('video/webm; codecs="vp09, opus"'),
-        derivedContentType: element.canPlayType('video/webm; codecs="vp09.00.11.08, opus"'),
-      }
-    })
-    test.skip(!support.profile0, `VP9 decoding unavailable in ${test.info().project.name}`)
-    expect(support.bare).toBe(false)
-    expect(support.profile2).toBe(true)
-    expect(support.vp8).toBe(true)
-    expect(support.bareContentType).toBe('')
-    expect(support.derivedContentType).not.toBe('')
+  test('requires a fully qualified VP9 profile 0 WebCodecs identifier', async ({ page }) => {
+    test.skip(!await decodesWithWebCodecs(page, { video: 'vp09.00.11.08' }), `WebCodecs VP9 profile 0 unavailable in ${test.info().project.name}`)
+    expect(await decodesWithWebCodecs(page, { video: 'vp09' })).toBe(false)
+    // Profile 2 and native container playback have independent probes in their playback cases.
   })
 
   /**

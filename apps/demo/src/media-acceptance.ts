@@ -60,7 +60,7 @@ declare global {
  * mode, and a mode cannot claim a path the corpus does not declare.
  *
  * `claims: null` marks a mode that is not route evidence: the `fault-*` routes assert transport
- * and container errors, and the two HEVC modes pin the absence of any route.
+ * and container errors, and custom HEVC asserts the explicit codec-scope refusal.
  */
 interface AcceptanceModeDeclaration {
   readonly sample: string

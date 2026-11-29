@@ -69,8 +69,8 @@
       "name": "@mx-player-max/decoder-webcodecs",
       "directory": "packages/decoder-webcodecs",
       "testFiles": 8,
-      "tests": 86,
-      "passed": 86,
+      "tests": 88,
+      "passed": 88,
       "skipped": 0,
       "todo": 0
     },
@@ -194,8 +194,8 @@
   ],
   "totals": {
     "testFiles": 144,
-    "tests": 1025,
-    "passed": 1025,
+    "tests": 1027,
+    "passed": 1027,
     "skipped": 0,
     "todo": 0
   }

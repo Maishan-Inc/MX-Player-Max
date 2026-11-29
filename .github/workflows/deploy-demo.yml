@@ -41,7 +41,15 @@ jobs:
       - run: pnpm verify:packages
       - run: pnpm test:release
       - run: pnpm exec playwright install --with-deps chromium
-      - run: pnpm test:pages
+      - id: pages_test
+        run: pnpm test:pages
+      - name: Upload Playwright failure diagnostics
+        if: failure() && steps.pages_test.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pages-test-diagnostics
+          path: test-results/
+          retention-days: 7
       - name: Upload verified Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:

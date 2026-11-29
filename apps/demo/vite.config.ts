@@ -53,6 +53,8 @@ const MODEL_ASSETS = new Map([
 
 export default defineConfig(({ mode }) => ({
   base: mode === 'pages' ? './' : '/',
+  // The render-switch harness has its own document and boot module, not the React landing page.
+  ...(mode === 'pages' ? {} : { build: { rollupOptions: { input: ['index.html', 'render-switch.html'] } } }),
   plugins: [serveAcceptanceAssets(), serveModelAssets(), serveQualityAssets(), serveSampleRanges(), react()],
   server: { host: true, port: 4173 },
   preview: { host: true, port: 4173 },
